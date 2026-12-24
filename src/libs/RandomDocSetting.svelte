@@ -5,9 +5,6 @@
   import { showMessage } from "siyuan"
   import IncrementalReviewer, { DEFAULT_PRIORITY, MAX_PRIORITY, MIN_PRIORITY } from "../service/IncrementalReviewer"
   import { isLocked } from "../stores/lockStore"
-  // [TEMP-CLEANUP:START]
-  import LegacyMetricCleanupSection from "../temp/LegacyMetricCleanupSection.svelte"
-  // [TEMP-CLEANUP:END]
 
   // props
   export let pluginInstance: RandomDocPlugin
@@ -476,14 +473,6 @@
               {/if}
             </div>
           </div>
-
-          <!-- [TEMP-CLEANUP:START] -->
-          <div class="form-row">
-            <div class="form-group">
-              <LegacyMetricCleanupSection {pluginInstance} />
-            </div>
-          </div>
-          <!-- [TEMP-CLEANUP:END] -->
           
           <!-- 清空所有文档优先级和漫游数据 -->
           <div class="form-row">
