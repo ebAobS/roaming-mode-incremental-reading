@@ -46,7 +46,6 @@ import KernelApi from "./api/kernel-api"
 import IncrementalReviewer from "./service/IncrementalReviewer"
 import { initFloatingButton } from "./floatingButton"
 import PluginSidebar from "./libs/PluginSidebar.svelte"
-import IncrementalConfig, { Metric } from "./models/IncrementalConfig"
 import RandomDocConfig, { FilterMode, ReviewMode } from "./models/RandomDocConfig"
 import { icons } from "./utils/svg"
 
@@ -256,29 +255,6 @@ export default class RandomDocPlugin extends Plugin {
     return normalized
   }
 
-  private normalizeMetric(metric: unknown, index: number): Metric | null {
-    if (!this.isPlainObject(metric)) {
-      return null
-    }
-
-    const id =
-      typeof metric.id === "string" && metric.id.trim().length > 0
-        ? metric.id.trim()
-        : `metric_${index + 1}`
-    const name =
-      typeof metric.name === "string" && metric.name.trim().length > 0
-        ? metric.name.trim()
-        : id
-
-    return {
-      id,
-      name,
-      value: this.clampNumber(metric.value, 5, 0, 10),
-      weight: this.clampNumber(metric.weight, 10, 0),
-      description: typeof metric.description === "string" ? metric.description : "",
-    }
-  }
-
   private hasMeaningfulConfigChanges(original: unknown, normalized: unknown) {
     try {
       return JSON.stringify(original) !== JSON.stringify(normalized)
@@ -322,11 +298,7 @@ export default class RandomDocPlugin extends Plugin {
     normalizedConfig.filterHistory = Array.isArray(normalizedConfig.filterHistory)
       ? normalizedConfig.filterHistory
       : []
-    normalizedConfig.incrementalConfigId =
-      typeof normalizedConfig.incrementalConfigId === "string" &&
-      normalizedConfig.incrementalConfigId.trim().length > 0
-        ? normalizedConfig.incrementalConfigId.trim()
-        : defaultConfig.incrementalConfigId
+    delete (normalizedConfig as any).incrementalConfigId
     normalizedConfig.excludeVisited = normalizedConfig.excludeVisited !== false
     normalizedConfig.recentAnchorCount = Math.max(
       1,
@@ -358,30 +330,6 @@ export default class RandomDocPlugin extends Plugin {
       0,
       1
     )
-
-    return normalizedConfig
-  }
-
-  public normalizeIncrementalConfig(rawConfig: unknown) {
-    const normalizedConfig = new IncrementalConfig()
-    if (!this.isPlainObject(rawConfig) || !Array.isArray(rawConfig.metrics)) {
-      return normalizedConfig
-    }
-
-    const seenMetricIds = new Set<string>()
-    const metrics = rawConfig.metrics
-      .map((metric, index) => this.normalizeMetric(metric, index))
-      .filter((metric): metric is Metric => {
-        if (!metric || seenMetricIds.has(metric.id)) {
-          return false
-        }
-        seenMetricIds.add(metric.id)
-        return true
-      })
-
-    if (metrics.length > 0) {
-      normalizedConfig.metrics = metrics
-    }
 
     return normalizedConfig
   }
@@ -423,35 +371,6 @@ export default class RandomDocPlugin extends Plugin {
   public async saveMainConfig(config: unknown) {
     const normalizedConfig = this.normalizeMainConfig(config)
     await this.saveData(storeName, normalizedConfig)
-    return normalizedConfig
-  }
-
-  public async loadIncrementalConfig(storageName?: string) {
-    const defaultStorageName = new RandomDocConfig().incrementalConfigId
-    const resolvedStorageName = this.resolveStorageName(storageName, defaultStorageName)
-    const rawConfig = await this.safeLoadWithDefault(
-      resolvedStorageName,
-      () => new IncrementalConfig(),
-      defaultStorageName
-    )
-    const normalizedConfig = this.normalizeIncrementalConfig(rawConfig)
-
-    if (this.hasMeaningfulConfigChanges(rawConfig, { metrics: normalizedConfig.metrics })) {
-      try {
-        await this.saveData(resolvedStorageName, { metrics: normalizedConfig.metrics })
-      } catch (error) {
-        this.baseLogger.warn(`Persist normalized incremental config failed for ${resolvedStorageName}`, error)
-      }
-    }
-
-    return normalizedConfig
-  }
-
-  public async saveIncrementalConfig(storageName: string | undefined, config: unknown) {
-    const defaultStorageName = new RandomDocConfig().incrementalConfigId
-    const resolvedStorageName = this.resolveStorageName(storageName, defaultStorageName)
-    const normalizedConfig = this.normalizeIncrementalConfig(config)
-    await this.saveData(resolvedStorageName, { metrics: normalizedConfig.metrics })
     return normalizedConfig
   }
 

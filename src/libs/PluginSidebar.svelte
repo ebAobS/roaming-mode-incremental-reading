@@ -20,12 +20,11 @@
   import PageUtil from "../utils/pageUtil"
   import MetricsPanel from "./MetricsPanel.svelte"
   import PriorityBarChart from "./PriorityBarChart.svelte"
-  import type { Metric } from "../models/IncrementalConfig"
 
   export let pluginInstance: RandomDocPlugin
 
   const tabs = [
-    { key: "filters", label: "筛选与指标" },
+    { key: "filters", label: "筛选与优先级" },
     { key: "chart", label: "点状图" },
     { key: "priority", label: "优先级排序表" },
     { key: "visited", label: "已漫游文档" },
@@ -35,7 +34,7 @@
   let activeTab = 0
   $: currentTabKey = tabs[activeTab]?.key || ""
   let isLoading = false
-  let metricsLoading = false
+  let priorityInfoLoading = false
   let priorityLoading = false
   let visitedLoading = false
 
@@ -73,8 +72,7 @@
   let remainingDocCount = 0
   let filteredDocCount = 0
   let isFilteredDocCountLoading = false
-  let docMetrics: Metric[] = []
-  let docPriority: { [key: string]: number } = {}
+  let currentDocPriority = 5.0
 
   const workspaceWordCountService = new WorkspaceWordCountService(pluginInstance)
   let workspaceWordCount: WorkspaceWordCountSnapshot | null = null
@@ -195,7 +193,6 @@
   const ensureReviewer = async () => {
     if (!pr) {
       pr = new IncrementalReviewer(storeConfig, pluginInstance)
-      await pr.initIncrementalConfig()
     }
     return pr
   }
@@ -434,51 +431,18 @@
 
       const clamp = (v: number) => Math.max(0, Math.min(10, v))
       const targetPriorities = normalized.map(({ id, normalized }) => ({
-        id,
+        docId: id,
         priority: clamp(minPriority + targetRange * normalized),
       }))
 
-      const metrics = reviewer.getMetrics()
-      const totalWeight = metrics.reduce((sum, m) => sum + m.weight, 0)
-      const docPriorityDataList = await reviewer.batchGetDocPriorityData(docIds)
-      const docPriorityMap = new Map(docPriorityDataList.map((d) => [d.docId, d]))
-
-      for (const item of targetPriorities) {
-        const docData = docPriorityMap.get(item.id)
-        if (!docData) continue
-
-        const oldPriority =
-          totalWeight > 0
-            ? metrics.reduce((sum, metric) => sum + (docData.metrics[metric.id] || 0) * metric.weight, 0) /
-              totalWeight
-            : 0
-
-        const newMetrics = new Map<string, number>()
-        if (oldPriority <= 0) {
-          metrics.forEach((metric) => {
-            const value = totalWeight > 0 ? item.priority * (metric.weight / totalWeight) : 0
-            newMetrics.set(metric.id, clamp(value))
-          })
-        } else {
-          const ratio = item.priority / oldPriority
-          metrics.forEach((metric) => {
-            const value = (docData.metrics[metric.id] || 0) * ratio
-            newMetrics.set(metric.id, clamp(value))
-          })
-        }
-
-        await Promise.all(
-          metrics.map((metric) => reviewer.updateDocMetric(item.id, metric.id, newMetrics.get(metric.id) || 0))
-        )
-        await reviewer.updateDocPriority(item.id, item.priority)
-      }
+      await reviewer.batchUpdateDocPriorities(targetPriorities)
 
       await refreshPriorityBarPoints()
       if (currentTabKey === "priority") {
         await loadPriorityList()
       }
       if (currentRndId && docIds.includes(currentRndId)) {
-        await refreshCurrentDocMetrics()
+        await refreshCurrentDocPriority()
       }
       if (!silent) {
         showMessage("已根据推荐相关性对齐优先级", 3000, "info")
@@ -911,28 +875,45 @@ const sortHistory = (items: FilterHistoryItem[]) =>
     }
   }
 
-  const refreshCurrentDocMetrics = async () => {
+  const refreshCurrentDocPriority = async () => {
     if (!currentRndId) {
-      docPriority = {}
-      docMetrics = []
+      currentDocPriority = 5.0
       return
     }
-    metricsLoading = true
+    priorityInfoLoading = true
     try {
       const reviewer = await ensureReviewer()
       const processingDocId = currentRndId
-      const docPriorityData = await reviewer.getDocPriorityData(processingDocId)
+      const priority = await reviewer.getDocPriority(processingDocId)
       if (processingDocId !== currentRndId) {
         return
       }
-      docPriority = docPriorityData.metrics
-      docMetrics = reviewer.getMetrics()
+      currentDocPriority = priority
     } catch (error) {
-      pluginInstance.logger.error("获取文档指标失败", error)
-      docPriority = {}
-      docMetrics = []
+      pluginInstance.logger.error("获取文档优先级失败", error)
+      currentDocPriority = 5.0
     } finally {
-      metricsLoading = false
+      priorityInfoLoading = false
+    }
+  }
+
+  const handlePanelPriorityChange = (e: CustomEvent<{ docId?: string; priority: number }>) => {
+    const updatedPriority = e.detail?.priority
+    const targetDocId = e.detail?.docId || currentRndId
+    if (typeof updatedPriority !== "number" || !Number.isFinite(updatedPriority)) return
+
+    if (targetDocId === currentRndId) {
+      currentDocPriority = updatedPriority
+    }
+    if (targetDocId && priorityBarPoints.length > 0) {
+      priorityBarPoints = priorityBarPoints.map((point) =>
+        point.id === targetDocId ? { ...point, priority: updatedPriority } : point
+      )
+    }
+    if (targetDocId && priorityList.length > 0) {
+      priorityList = priorityList
+        .map((item) => (item.id === targetDocId ? { ...item, priority: updatedPriority } : item))
+        .sort((a, b) => b.priority - a.priority)
     }
   }
 
@@ -955,10 +936,10 @@ const sortHistory = (items: FilterHistoryItem[]) =>
 
   const updateDocPriorityByValue = async (docId: string, newPriority: number) => {
     const reviewer = await ensureReviewer()
-    const metrics = reviewer.getMetrics()
-    await Promise.all(metrics.map((metric) => reviewer.updateDocMetric(docId, metric.id, newPriority)))
-    if (typeof reviewer.updateDocPriority === "function") {
-      await reviewer.updateDocPriority(docId, newPriority)
+    const clamped = Math.max(0, Math.min(10, newPriority))
+    await reviewer.updateDocPriority(docId, clamped)
+    if (docId === currentRndId) {
+      currentDocPriority = clamped
     }
   }
 
@@ -1053,27 +1034,10 @@ const sortHistory = (items: FilterHistoryItem[]) =>
     const { priority, id } = e.detail
     if (!id) return
     const reviewer = await ensureReviewer()
-    const docPriorityData = await reviewer.getDocPriorityData(id)
-    const metrics = reviewer.getMetrics()
-    const currentPriority = await (reviewer as any)["calculatePriority"](docPriorityData)
-    if (currentPriority.priority === 0) {
-      let totalWeight = metrics.reduce((sum, m) => sum + m.weight, 0)
-      for (const metric of metrics) {
-        const val = totalWeight > 0 ? priority * (metric.weight / totalWeight) : priority
-        await reviewer.updateDocMetric(id, metric.id, val)
-      }
-    } else {
-      const ratio = priority / currentPriority.priority
-      for (const metric of metrics) {
-        const val = (docPriorityData.metrics[metric.id] || 0) * ratio
-        await reviewer.updateDocMetric(id, metric.id, Math.max(0, Math.min(10, val)))
-      }
-    }
-    if (typeof reviewer.updateDocPriority === "function") {
-      await reviewer.updateDocPriority(id, priority)
-    }
+    const clamped = Math.max(0, Math.min(10, priority))
+    await reviewer.updateDocPriority(id, clamped)
     if (id === currentRndId) {
-      docPriority = (await reviewer.getDocPriorityData(id)).metrics
+      currentDocPriority = clamped
     }
     await refreshPriorityBarPoints()
     draggingPriority = null
@@ -1226,7 +1190,7 @@ const sortHistory = (items: FilterHistoryItem[]) =>
         ;(storeConfig as any).currentRndId = docId
         await pluginInstance.saveData(storeName, storeConfig)
       }
-      await refreshCurrentDocMetrics()
+      await refreshCurrentDocPriority()
       await reviewer.recordVisitAndRoam(docId)
       const total = await reviewer.getTotalDocCount(storeConfig)
       const visitedCount = await reviewer.getVisitedCount(storeConfig)
@@ -1312,7 +1276,7 @@ const sortHistory = (items: FilterHistoryItem[]) =>
         return
       }
 
-      await refreshCurrentDocMetrics()
+      await refreshCurrentDocPriority()
 
       const selectionProbability = (() => {
         try {
@@ -1360,8 +1324,7 @@ const sortHistory = (items: FilterHistoryItem[]) =>
       pluginInstance.logger.error("漫游失败", error)
       showMessage("漫游失败: " + (error?.message || error), 3000, "error")
       currentRndId = undefined
-      docPriority = {}
-      docMetrics = []
+      currentDocPriority = 5.0
     } finally {
       isLoading = false
     }
@@ -1416,7 +1379,7 @@ const sortHistory = (items: FilterHistoryItem[]) =>
         if (blockResult) {
           currentRndId = savedDocId
           currentRoamingDocTitle = resolveDocTitleFromBlock(blockResult, savedDocId)
-          await refreshCurrentDocMetrics()
+          await refreshCurrentDocPriority()
           await refreshPriorityBarPoints()
         } else {
           ;(storeConfig as any).currentRndId = undefined
@@ -1658,23 +1621,23 @@ const sortHistory = (items: FilterHistoryItem[]) =>
       </div>
 
       <div class="section">
-        {#if currentRndId && docMetrics.length > 0}
+        {#if currentRndId && pr}
           <MetricsPanel
             pluginInstance={pluginInstance}
             docId={currentRndId}
             reviewer={pr}
-            metrics={docMetrics}
-            {docPriority}
+            totalPriority={currentDocPriority}
             roamingDocTitle={currentRoamingDocTitle}
             roamingMode={currentRoamingMode}
             roamingProbability={currentRoamingProbability}
             visitedDocCount={visitedDocCount}
             remainingDocCount={remainingDocCount}
+            on:priorityChange={handlePanelPriorityChange}
           />
-        {:else if metricsLoading}
-          <div class="placeholder">正在加载指标...</div>
+        {:else if priorityInfoLoading}
+          <div class="placeholder">正在加载文档优先级...</div>
         {:else}
-          <div class="placeholder">点击下方“继续漫游”后，将显示当前文档指标。</div>
+          <div class="placeholder">点击下方“继续漫游”后，将显示当前文档优先级与漫游信息。</div>
         {/if}
       </div>
 

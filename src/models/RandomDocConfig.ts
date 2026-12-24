@@ -112,15 +112,9 @@ class RandomDocConfig {
   tags: string[] = []
 
   /**
-   * ??????????????
+   * 筛选历史记录
    */
   public filterHistory: Array<any> = []
-
-  /**
-   * 2.9 渐进模式配置ID
-   * 用于存储渐进模式的配置数据
-   */
-  incrementalConfigId = "incremental_config"
 
   /**
    * 2.10 是否排除今日已访问文档

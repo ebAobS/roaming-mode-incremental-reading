@@ -208,7 +208,6 @@ export async function initFloatingButton(pluginInstance: RandomDocPlugin) {
       
       // 2. 创建 reviewer 实例
       const reviewer = new IncrementalReviewer(storeConfig, pluginInstance)
-      await reviewer.initIncrementalConfig()
       
       // 3. 获取随机文档
       const result = await reviewer.getRandomDoc(storeConfig)

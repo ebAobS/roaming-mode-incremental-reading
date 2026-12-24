@@ -2,10 +2,12 @@
   import RandomDocPlugin from "../index"
   import { onMount } from "svelte"
   import RandomDocConfig from "../models/RandomDocConfig"
-  import { showMessage, Dialog } from "siyuan"
-  import IncrementalReviewer from "../service/IncrementalReviewer"
-  import type { Metric } from "../models/IncrementalConfig"
-  import { isLocked, toggleLock } from "../stores/lockStore"
+  import { showMessage } from "siyuan"
+  import IncrementalReviewer, { DEFAULT_PRIORITY, MAX_PRIORITY, MIN_PRIORITY } from "../service/IncrementalReviewer"
+  import { isLocked } from "../stores/lockStore"
+  // [TEMP-CLEANUP:START]
+  import LegacyMetricCleanupSection from "../temp/LegacyMetricCleanupSection.svelte"
+  // [TEMP-CLEANUP:END]
 
   // props
   export let pluginInstance: RandomDocPlugin
@@ -21,15 +23,7 @@
   
   // 渐进模式配置相关
   let reviewer: IncrementalReviewer
-  let metrics: Metric[] = []
-  let newMetric: Partial<Metric> = { id: "", name: "", weight: 10, value: 5, description: "" }
 
-  // 进度状态
-  let isProcessing = false
-  let processProgress = 0
-  let processTotal = 0
-  let processCurrent = 0
-  
   // 批量随机重置文档优先级相关变量
   let batchResetCurrentMin = 0;
   let batchResetCurrentMax = 10;
@@ -47,7 +41,7 @@
   let clearDataCurrent = 0;
 
   let activeTab = 0;
-  const tabList = ["基本配置", "文档指标配置", "批量优先级重置", "智能推荐设置"];
+  const tabList = ["基本配置", "批量优先级重置", "智能推荐设置"];
 
   // 推荐配置
   let recommendRecentCount = 3
@@ -84,144 +78,33 @@
       storeConfig.autoAlignRecommendationPriority = autoAlignRecommendationPriority
       storeConfig = await pluginInstance.saveMainConfig(storeConfig)
       pluginInstance.setDebugLogEnabled(enableDebugLog)
-      
-      // 保存渐进配置
-      if (reviewer) {
-        await reviewer.saveIncrementalConfig()
-        
-        // 只有在文档指标配置栏(activeTab === 1)才执行文档指标修复
-        if (activeTab === 1) {
-          // 开始处理文档，显示进度条
-          isProcessing = true
-          processProgress = 0
-          processCurrent = 0
-          processTotal = 0
-          
-          // 查找所有指标值为0的文档，将它们改为默认值5
-          const repairResult = await reviewer.repairAllDocumentMetrics((current, total) => {
-            processCurrent = current
-            processTotal = total
-            processProgress = Math.floor((current / total) * 100)
-          })
-          
-          // 重置进度状态
-          isProcessing = false
-          
-          // 格式化统计信息
-          const stats = []
-          if (repairResult.updatedDocs > 0) {
-            // 添加修复的指标信息
-            if (repairResult.updatedMetrics.length > 0) {
-              const updatedMetricsSummary = repairResult.updatedMetrics
-                .filter(m => m.count > 0)
-                .map(m => `"${m.name}"(${m.count}篇)`)
-                .join("、")
-              stats.push(`修复了${repairResult.updatedMetrics.reduce((sum, m) => sum + m.count, 0)}个指标值(${updatedMetricsSummary})`)
-            }
-          
-            // 添加删除的指标信息
-            if (repairResult.deletedMetricsCount > 0) {
-              stats.push(`删除了${repairResult.deletedMetricsCount}个无效指标`)
-            }
-            
-            // 添加优先级计算信息
-            if (repairResult.updatedPriorities > 0) {
-              stats.push(`重新计算了${repairResult.updatedPriorities}个文档的优先级`)
-            }
-            
-            // 显示总结信息
-            const statsSummary = stats.join("，")
-            pluginInstance.logger.info(`已处理${repairResult.totalDocs}篇文档，${repairResult.updatedDocs}篇被更新。${statsSummary}`)
-            showMessage(`已处理${repairResult.totalDocs}篇文档，${repairResult.updatedDocs}篇被更新。${statsSummary}`, 7000)
-          } else {
-            showMessage(`已处理${repairResult.totalDocs}篇文档，所有文档指标都已正确设置`, 3000)
-          }
-        }
-      }
 
-      if (!isProcessing) {
-        showMessage(`${pluginInstance.i18n.settingConfigSaveSuccess}`, 2000, "info")
-        dialog.destroy()
-      }
+      showMessage(`${pluginInstance.i18n.settingConfigSaveSuccess}`, 2000, "info")
+      dialog.destroy()
     } catch (error) {
-      // 发生错误时也要重置进度状态
-      isProcessing = false
       showMessage("保存配置失败: " + error.message, 5000, "error")
     }
-  }
-
-  // 添加新指标
-  async function addMetric() {
-    // 验证输入
-    if (!newMetric.id || !newMetric.name) {
-      showMessage("ID和名称不能为空", 3000, "error")
-      return
-    }
-    
-    if (metrics.some(m => m.id === newMetric.id)) {
-      showMessage("ID已存在", 3000, "error")
-      return
-    }
-    
-    // 创建完整的指标对象
-    const metric: Metric = {
-      id: newMetric.id,
-      name: newMetric.name,
-      value: newMetric.value || 5,
-      weight: newMetric.weight || 10,
-      description: newMetric.description || ""
-    }
-    
-    // 添加指标
-    await reviewer.addMetric(metric)
-    
-    // 更新指标列表
-    metrics = reviewer.getMetrics()
-    
-    // 重置表单
-    newMetric = { id: "", name: "", weight: 10, value: 5, description: "" }
-    
-    showMessage("指标已添加", 2000)
-  }
-
-  // 删除指标
-  async function removeMetric(metricId: string) {
-    // 至少保留一个指标
-    if (metrics.length <= 1) {
-      showMessage("至少需要保留一个指标", 3000, "error")
-      return
-    }
-    
-    // 删除指标
-    await reviewer.removeMetric(metricId)
-    
-    // 更新指标列表
-    metrics = reviewer.getMetrics()
-    
-    showMessage("指标已删除", 2000)
-  }
-
-  // 更新指标权重
-  async function updateMetricWeight(metricId: string, newWeight: number) {
-    // 确保权重为正数
-    newWeight = Math.max(1, newWeight)
-    
-    // 更新指标
-    await reviewer.updateMetric(metricId, { weight: newWeight })
-    
-    // 更新指标列表
-    metrics = reviewer.getMetrics()
   }
 
   // 批量随机重置文档优先级
   async function batchRandomResetPriority() {
     try {
+      const currentMin = Math.max(MIN_PRIORITY, Math.min(MAX_PRIORITY, Number(batchResetCurrentMin)))
+      const currentMax = Math.max(MIN_PRIORITY, Math.min(MAX_PRIORITY, Number(batchResetCurrentMax)))
+      const newMin = Math.max(MIN_PRIORITY, Math.min(MAX_PRIORITY, Number(batchResetNewMin)))
+      const newMax = Math.max(MIN_PRIORITY, Math.min(MAX_PRIORITY, Number(batchResetNewMax)))
+
+      if (!Number.isFinite(currentMin) || !Number.isFinite(currentMax) || !Number.isFinite(newMin) || !Number.isFinite(newMax)) {
+        showMessage("请输入有效的优先级范围数值", 3000, "error");
+        return;
+      }
+
       // 输入验证
-      if (batchResetCurrentMin > batchResetCurrentMax) {
+      if (currentMin > currentMax) {
         showMessage("当前优先级下限不能大于上限", 3000, "error");
         return;
       }
-      if (batchResetNewMin > batchResetNewMax) {
+      if (newMin > newMax) {
         showMessage("重置后优先级下限不能大于上限", 3000, "error");
         return;
       }
@@ -233,32 +116,35 @@
       batchResetTotal = 0;
       
       // 构建过滤条件
-      const filterCondition = reviewer.buildFilterCondition(storeConfig);
+      const filterCondition = await reviewer.buildFilterCondition(storeConfig);
       
-      // 构建SQL查询，找出所有在指定优先级范围内的文档
-      const metricIds = metrics.map(m => m.id);
-      let metricConditions = [];
-      
-      // 为每个指标创建条件：在指定优先级范围内的文档
-      for (const metricId of metricIds) {
-        const metricCondition = `
-          (
+      // 构建SQL查询，找出所有在指定优先级范围内的文档（未设置优先级的文档按默认值 5.0 视为在包含 5.0 的范围内）
+      const includesDefaultPriority = currentMin <= DEFAULT_PRIORITY && currentMax >= DEFAULT_PRIORITY;
+      const priorityCondition = includesDefaultPriority
+        ? `AND (
             EXISTS (
-              SELECT 1 FROM attributes 
-              WHERE block_id = blocks.id 
-              AND name = 'custom-metric-${metricId}'
-              AND CAST(value AS REAL) >= ${batchResetCurrentMin}
-              AND CAST(value AS REAL) <= ${batchResetCurrentMax}
+              SELECT 1 FROM attributes
+              WHERE block_id = blocks.id
+              AND name = 'custom-priority'
+              AND value <> ''
+              AND CAST(value AS REAL) >= ${currentMin}
+              AND CAST(value AS REAL) <= ${currentMax}
             )
-          )
-        `;
-        metricConditions.push(metricCondition);
-      }
-      
-      // 组合所有条件，任一指标满足条件即可
-      const priorityCondition = metricConditions.length > 0 
-        ? `AND (${metricConditions.join(" OR ")})` 
-        : "";
+            OR NOT EXISTS (
+              SELECT 1 FROM attributes
+              WHERE block_id = blocks.id
+              AND name = 'custom-priority'
+              AND value <> ''
+            )
+          )`
+        : `AND EXISTS (
+            SELECT 1 FROM attributes
+            WHERE block_id = blocks.id
+            AND name = 'custom-priority'
+            AND value <> ''
+            AND CAST(value AS REAL) >= ${currentMin}
+            AND CAST(value AS REAL) <= ${currentMax}
+          )`;
       
       // 构建完整的查询语句
       const countSql = `
@@ -284,7 +170,7 @@
       }
       
       // 分页获取所有符合条件的文档
-      const pageSize = 50;
+      const pageSize = 500;
       let allDocs = [];
       
       for (let offset = 0; offset < batchResetTotal; offset += pageSize) {
@@ -307,29 +193,20 @@
         batchResetProgress = Math.floor((allDocs.length / batchResetTotal) * 40); // 前40%进度用于收集文档
       }
       
-      // 处理每个文档，随机设置新的优先级
-      for (let i = 0; i < allDocs.length; i++) {
-        const doc = allDocs[i];
-        batchResetCurrent = i + 1;
-        
-        // 计算处理进度 (40%~100%)
-        batchResetProgress = Math.floor(40 + (i / allDocs.length) * 60);
-        
-        // 为每个指标生成一个新的随机优先级值
-        const updatedMetrics = {};
-        for (const metric of metrics) {
-          // 生成随机值，保留两位小数
-          const randomValue = (Math.random() * (batchResetNewMax - batchResetNewMin) + batchResetNewMin).toFixed(2);
-          updatedMetrics[`custom-metric-${metric.id}`] = randomValue;
-        }
-        
-        // 更新文档指标
-        await pluginInstance.kernelApi.setBlockAttrs(doc.id, updatedMetrics);
-        
-        // 每处理20个文档显示一次进度
-        if (i % 20 === 0 || i === allDocs.length - 1) {
-          showMessage(`正在重置文档优先级: ${i+1}/${allDocs.length}`, 800, "info");
-        }
+      // 分批随机设置新的文档优先级
+      const updateBatchSize = 50;
+      for (let i = 0; i < allDocs.length; i += updateBatchSize) {
+        const chunk = allDocs.slice(i, i + updateBatchSize);
+        const updates = chunk.map((doc) => ({
+          docId: doc.id,
+          priority: parseFloat((Math.random() * (newMax - newMin) + newMin).toFixed(2)),
+        }));
+
+        await reviewer.batchUpdateDocPriorities(updates, updateBatchSize);
+
+        batchResetCurrent = Math.min(allDocs.length, i + chunk.length);
+        batchResetProgress = Math.floor(40 + (batchResetCurrent / allDocs.length) * 60);
+        showMessage(`正在重置文档优先级: ${batchResetCurrent}/${allDocs.length}`, 800, "info");
       }
       
       // 处理完成
@@ -343,7 +220,7 @@
     }
   }
 
-  // 清空所有文档指标和优先级数据
+  // 清空所有文档优先级和漫游数据
   async function clearAllDocumentData() {
     try {
       // 显示警告确认对话框
@@ -351,12 +228,11 @@
 
 此操作将删除所有文档的以下属性：
 • 文档优先级 (custom-priority)
-• 所有文档指标 (custom-metric-*)
 • 漫游次数记录 (custom-roaming-count)
 • 漫游时间记录 (custom-roaming-last)
 • 访问次数记录 (custom-visit-count)
 
-完全卸载本插件前使用这个功能，删除文档优先级、文档指标、漫游记录和访问记录属性数据。
+完全卸载本插件前使用这个功能，删除文档优先级、漫游记录和访问记录属性数据。
 好的插件，不乱拉屎(≖ᴗ≖๑)
 
 确定要继续吗？`
@@ -384,7 +260,7 @@
       isProcessingClearData = false
       
       // 显示完成信息
-      showMessage(`已清空 ${clearResult.clearedDocs} 篇文档的指标和优先级数据`, 5000, "info")
+      showMessage(`已清空 ${clearResult.clearedDocs} 篇文档的优先级和漫游数据`, 5000, "info")
       
       // 自动关闭设置页面
       setTimeout(() => {
@@ -402,11 +278,9 @@
     dialog.destroy()
   }
   
-  // 初始化渐进模式配置
-  async function initIncrementalConfig() {
+  // 初始化审阅器实例
+  function initReviewer() {
     reviewer = new IncrementalReviewer(storeConfig, pluginInstance)
-    await reviewer.initIncrementalConfig()
-    metrics = reviewer.getMetrics()
   }
 
   onMount(async () => {
@@ -424,10 +298,7 @@
     recommendMaxParagraphs = storeConfig?.recommendMaxParagraphs ?? 8
     autoAlignRecommendationPriority = storeConfig?.autoAlignRecommendationPriority ?? false
       
-    // 如果当前是渐进模式，初始化渐进配置
-    if (reviewMode === "incremental") {
-      await initIncrementalConfig()
-    }
+    initReviewer()
   })
 </script>
 
@@ -525,109 +396,6 @@
       </div>
     {/if}
     {#if activeTab === 1}
-      <!-- 文档指标配置页内容 -->
-      <div class="fn__block form-item incremental-config-section">
-        {#if metrics && metrics.length > 0}
-          <div class="config-section">
-            <h4>已有指标</h4>
-            <p class="help-text">权重总和将自动调整为100%</p>
-            <div class="table-container">
-              <table class="metrics-table">
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>名称</th>
-                    <th>权重 (%)</th>
-                    <th>描述</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {#each metrics as metric}
-                    <tr>
-                      <td>{metric.id}</td>
-                      <td>{metric.name}</td>
-                      <td>
-                        <input 
-                          type="number" 
-                          value={metric.weight.toFixed(0)} 
-                          min="1" 
-                          on:change={(e) => updateMetricWeight(metric.id, parseFloat(e.currentTarget.value))}
-                        />
-                      </td>
-                      <td>{metric.description || "-"}</td>
-                      <td>
-                        <button class="delete-button" on:click={() => removeMetric(metric.id)}>删除</button>
-                      </td>
-                    </tr>
-                  {/each}
-                </tbody>
-              </table>
-            </div>
-          </div>
-          <div class="config-section compact-section">
-            <h4>添加新指标</h4>
-            <div class="form-row">
-              <div class="form-group small-group">
-                <label for="newMetricId">ID</label>
-                <input 
-                  type="text" 
-                  id="newMetricId" 
-                  bind:value={newMetric.id} 
-                  placeholder="ID"
-                />
-              </div>
-              <div class="form-group small-group">
-                <label for="newMetricName">名称</label>
-                <input 
-                  type="text" 
-                  id="newMetricName" 
-                  bind:value={newMetric.name} 
-                  placeholder="名称"
-                />
-              </div>
-              <div class="form-group tiny-group">
-                <label for="newMetricWeight">权重</label>
-                <input 
-                  type="number" 
-                  id="newMetricWeight" 
-                  bind:value={newMetric.weight} 
-                  min="1" 
-                  max="100"
-                />
-              </div>
-              <div class="form-group">
-                <label for="newMetricDescription">描述 (可选)</label>
-                <input 
-                  type="text" 
-                  id="newMetricDescription" 
-                  bind:value={newMetric.description} 
-                  placeholder="简短描述"
-                />
-              </div>
-              <div class="form-group button-group">
-                <button class="add-button" on:click={addMetric}>添加</button>
-              </div>
-            </div>
-          </div>
-        {/if}
-        {#if isProcessing}
-          <div class="fn__block form-item progress-section">
-            <h3>正在修复文档指标</h3>
-            <div class="progress-info">
-              正在处理 {processCurrent} / {processTotal} 篇文档 ({processProgress}%)
-            </div>
-            <div class="progress-bar-container">
-              <div class="progress-bar" style="width: {processProgress}%"></div>
-            </div>
-            <p class="b3-label__text">正在扫描并修复文档指标，分页处理中，请耐心等待...</p>
-            <p class="b3-label__text">大量文档处理可能需要较长时间，请勿关闭窗口</p>
-          </div>
-        {/if}
-      </div>
-    {/if}
-    
-    {#if activeTab === 2}
       <!-- 批量优先级重置页内容 -->
       <div class="fn__block form-item incremental-config-section">
         <div class="config-section">
@@ -708,13 +476,21 @@
               {/if}
             </div>
           </div>
+
+          <!-- [TEMP-CLEANUP:START] -->
+          <div class="form-row">
+            <div class="form-group">
+              <LegacyMetricCleanupSection {pluginInstance} />
+            </div>
+          </div>
+          <!-- [TEMP-CLEANUP:END] -->
           
-          <!-- 清空所有文档指标和优先级 -->
+          <!-- 清空所有文档优先级和漫游数据 -->
           <div class="form-row">
             <div class="form-group">
               <div class="clear-data-section">
-                <h4>清空所有文档指标和优先级</h4>
-                <p class="help-text">完全卸载本插件前使用这个功能，删除文档优先级、文档指标、漫游记录和访问记录属性数据。</p>
+                <h4>清空所有文档优先级和漫游数据</h4>
+                <p class="help-text">完全卸载本插件前使用这个功能，删除文档优先级、漫游记录和访问记录属性数据。</p>
                 <p class="help-text">好的插件，不乱拉屎(≖ᴗ≖๑)</p>
                 <div class="button-container">
                   {#if isProcessingClearData}
@@ -735,7 +511,7 @@
       </div>
     {/if}
 
-    {#if activeTab === 3}
+    {#if activeTab === 2}
       <!-- 智能推荐设置 -->
       <div class="fn__block form-item incremental-config-section">
         <div class="config-section">
@@ -909,33 +685,6 @@
     background-color: var(--b3-theme-surface);
   }
   
-  .table-container {
-    max-height: 120px;
-    overflow-y: auto;
-    border: 1px solid var(--b3-border-color);
-    border-radius: 4px;
-  }
-  
-  .metrics-table {
-    width: 100%;
-    border-collapse: collapse;
-  }
-  
-  .metrics-table th, .metrics-table td {
-    padding: 6px 10px;
-    text-align: left;
-    border-bottom: 1px solid var(--b3-border-color);
-  }
-  
-  .metrics-table th {
-    font-weight: 500;
-    color: var(--b3-theme-on-background);
-    background-color: var(--b3-theme-background);
-    position: sticky;
-    top: 0;
-    z-index: 1;
-  }
-  
   .form-row {
     display: flex;
     gap: 10px;
@@ -952,75 +701,6 @@
     margin-bottom: 3px;
     font-size: 12px;
     color: var(--b3-theme-on-surface);
-  }
-  
-  .delete-button {
-    padding: 3px 6px;
-    background-color: var(--b3-theme-error-lighter);
-    color: var(--b3-theme-error);
-    border: none;
-    border-radius: 3px;
-    cursor: pointer;
-    font-size: 12px;
-  }
-  
-  .delete-button:hover {
-    background-color: var(--b3-theme-error-light);
-  }
-  
-  .add-button {
-    padding: 5px 10px;
-    background-color: var(--b3-theme-primary-lighter);
-    color: var(--b3-theme-primary);
-    border: none;
-    border-radius: 3px;
-    cursor: pointer;
-    margin-top: 18px;
-    font-size: 13px;
-  }
-  
-  .add-button:hover {
-    background-color: var(--b3-theme-primary-light);
-  }
-  
-  .compact-section {
-    padding: 8px;
-    margin-bottom: 12px;
-  }
-  
-  .small-group {
-    max-width: 80px;
-  }
-  
-  .tiny-group {
-    max-width: 60px;
-  }
-  
-  .button-group {
-    max-width: 50px;
-    display: flex;
-    align-items: flex-end;
-  }
-  
-  .sql-editor {
-    height: 300px;
-    resize: vertical;
-    overflow: auto;
-    font-family: monospace;
-  }
-  
-  /* 进度条样式 */
-  .progress-section {
-    margin: 16px 0;
-    background-color: var(--b3-theme-surface);
-    border-radius: 4px;
-    border: 1px solid var(--b3-theme-primary-lightest);
-  }
-  
-  .progress-section h3 {
-    margin-top: 0;
-    color: var(--b3-theme-primary);
-    font-size: 14px;
   }
   
   .progress-info {
