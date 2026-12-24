@@ -36,6 +36,8 @@
  * 2. 配置类 - 定义插件的主要配置模型
  */
 
+import type { RoamPresetId } from "../domain/types"
+
 /**
  * 1. 枚举定义
  */
@@ -135,6 +137,15 @@ class RandomDocConfig {
   /** 推荐 - 是否自动对齐推荐优先级 */
   public autoAlignRecommendationPriority: boolean = false
 
+  /** Phase 1 - 漫游心态 Preset（balanced / focus / follow / explore） */
+  public roamPreset: RoamPresetId = "balanced"
+  /** Phase 1 - Softmax 随机探索度温度 tau（0.05~2.0，越小越偏向最高分） */
+  public roamTemperature: number = 0.55
+  /** Phase 1 - 是否启用两阶段渐进阅读冷却与饱和衰减策略 */
+  public enableAutoLifecycleEvolution: boolean = true
+  /** Phase 1 - 漫游与推荐时是否排除已归档（done）文档 */
+  public excludeDoneDocs: boolean = true
+
   /**
    * 2.12 是否在启动时自动重置已访问文档记录
    * 控制是否在每次启动时自动清空已访问文档记录
@@ -172,6 +183,10 @@ class RandomDocConfig {
     this.recommendMaxCandidates = this.recommendMaxCandidates ?? 120
     this.recommendMaxParagraphs = this.recommendMaxParagraphs ?? 8
     this.autoAlignRecommendationPriority = this.autoAlignRecommendationPriority ?? false
+    this.roamPreset = this.roamPreset || "balanced"
+    this.roamTemperature = this.roamTemperature ?? 0.55
+    this.enableAutoLifecycleEvolution = this.enableAutoLifecycleEvolution !== false
+    this.excludeDoneDocs = this.excludeDoneDocs !== false
   }
 
   /**

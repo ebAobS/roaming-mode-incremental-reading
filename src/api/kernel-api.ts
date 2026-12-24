@@ -397,6 +397,69 @@ class KernelApi extends BaseApi {
       return ""
     }
   }
+
+  /**
+   * 思源内核全文/语义块检索（method = 4 表示思源 v3.8+ 原生 Embedding 语义搜索）
+   */
+  public async fullTextSearchBlock(params: {
+    query: string
+    method?: number
+    types?: Record<string, boolean>
+    paths?: string[]
+    boxes?: string[]
+    groupBy?: number
+    orderBy?: number
+    page?: number
+    pageSize?: number
+  }): Promise<SiyuanData> {
+    const payload = {
+      query: params.query,
+      method: params.method ?? 4,
+      types: params.types ?? {
+        document: true,
+        heading: true,
+        paragraph: true,
+        list: true,
+        listItem: true,
+        blockquote: true,
+        codeBlock: false,
+        mathBlock: false,
+        table: false,
+        superBlock: false,
+        embedBlock: false,
+        htmlBlock: false,
+        databaseBlock: false,
+      },
+      paths: params.paths ?? [],
+      boxes: params.boxes ?? [],
+      groupBy: params.groupBy ?? 1,
+      orderBy: params.orderBy ?? 0,
+      page: params.page ?? 1,
+      pageSize: params.pageSize ?? 32,
+    }
+    return await this.siyuanRequest("/api/search/fullTextSearchBlock", payload)
+  }
+
+  /**
+   * 思源内核 HTTP 正向代理（用于前端调用第三方/本地 AI 接口遇 CORS 限制时的兜底）
+   */
+  public async forwardProxy(params: {
+    url: string
+    method?: string
+    timeout?: number
+    contentType?: string
+    headers?: Array<Record<string, string>>
+    payload?: string | object
+  }): Promise<SiyuanData> {
+    return await this.siyuanRequest("/api/network/forwardProxy", {
+      url: params.url,
+      method: params.method ?? "POST",
+      timeout: params.timeout ?? 30000,
+      contentType: params.contentType ?? "application/json",
+      headers: params.headers ?? [],
+      payload: typeof params.payload === "string" ? params.payload : JSON.stringify(params.payload ?? {}),
+    })
+  }
 }
 
 export default KernelApi

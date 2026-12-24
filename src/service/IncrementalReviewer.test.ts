@@ -41,6 +41,31 @@ const createMockEnv = (initialDocs: MockDoc[]) => {
         return { code: 0, msg: "", data: [{ total: all.length }] }
       }
 
+      if (/FROM attributes WHERE name = 'custom-priority'/i.test(normalized)) {
+        const rows = all
+          .filter(d => d.attrs["custom-priority"] !== undefined)
+          .map(d => ({ block_id: d.id, value: d.attrs["custom-priority"] }))
+        return { code: 0, msg: "", data: rows }
+      }
+
+      if (/LEFT JOIN attributes attr/i.test(normalized)) {
+        return {
+          code: 0,
+          msg: "",
+          data: all.map(d => ({
+            id: d.id,
+            content: d.content,
+            box: "nb-1",
+            path: `/${d.id}.sy`,
+            hpath: `/${d.id}`,
+            updated: "20260101",
+            created: "20260101",
+            tag: "",
+            priorityValue: d.attrs["custom-priority"] ?? null,
+          })),
+        }
+      }
+
       if (/^SELECT id, content FROM blocks/i.test(normalized)) {
         return {
           code: 0,
@@ -122,8 +147,8 @@ describe("IncrementalReviewer 纯优先级重构测试", () => {
     expect(setCalls.every(call => Object.keys(call.attrs).every(k => !k.startsWith("custom-metric-")))).toBe(true)
   })
 
-  it("batchGetDocumentPriorities 自动修复缺失优先级而不写入任何 custom-metric-*", async () => {
-    const { reviewer, docs, batchSetCalls } = createMockEnv([
+  it("batchGetDocumentPriorities 通过单次 SQL 查优先级、不触发 batchGetBlockAttrs 并自动修复缺失值", async () => {
+    const { reviewer, docs, batchSetCalls, kernelApi } = createMockEnv([
       { id: "d1", content: "Doc 1", attrs: { "custom-priority": "8.5000" } },
       { id: "d2", content: "Doc 2", attrs: {} },
       { id: "d3", content: "Doc 3", attrs: { "custom-priority": "-3" } },
@@ -131,6 +156,7 @@ describe("IncrementalReviewer 纯优先级重构测试", () => {
 
     const list = await reviewer.batchGetDocumentPriorities(["d1", "d2", "d3"])
 
+    expect(kernelApi.batchGetBlockAttrs).not.toHaveBeenCalled()
     expect(list).toEqual([
       { docId: "d1", priority: 8.5 },
       { docId: "d2", priority: 5 },
@@ -206,6 +232,8 @@ describe("IncrementalReviewer 纯优先级重构测试", () => {
       "custom-roaming-count": "",
       "custom-roaming-last": "",
       "custom-visit-count": "",
+      "custom-roam-state": "",
+      "custom-priority-meta": "",
     })
     expect(docs.get("d1")?.attrs).toEqual({ "custom-other": "keep-me" })
   })

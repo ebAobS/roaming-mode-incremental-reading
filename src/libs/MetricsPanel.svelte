@@ -25,8 +25,11 @@
 
 <script lang="ts">
   import { createEventDispatcher } from "svelte"
+  import { showMessage } from "siyuan"
   import RandomDocPlugin from "../index"
   import IncrementalReviewer, { DEFAULT_PRIORITY, MAX_PRIORITY, MIN_PRIORITY } from "../service/IncrementalReviewer"
+  import type { QuickFeedbackAction } from "../service/PriorityEvolutionService"
+  import type { DocLifecycleState } from "../domain/types"
   import { isLocked, toggleLock } from "../stores/lockStore"
 
   // props
@@ -46,9 +49,20 @@
   let errorMessage: string = ""
   let roamingCount: number = 0
   let roamingLastTime: string = "-"
+  let docLifecycleState: DocLifecycleState = "reading"
+  let docPriorityLocked: boolean = false
+  let docDeepReadCount: number = 0
+  let quickActionBusy: boolean = false
   let editingPriority: boolean = false
   let priorityInputValue: string = DEFAULT_PRIORITY.toFixed(2)
   let lastLoadedDocId: string = ""
+
+  const stateLabels: Record<DocLifecycleState, string> = {
+    inbox: "📥 新入库",
+    reading: "📖 加工中",
+    evergreen: "🌿 常青查阅",
+    done: "✅ 已归档",
+  }
 
   // 可折叠状态 - 移动端默认折叠节省空间，但弹窗模式强制展开
   let isCollapsed: boolean = forceExpanded ? false : (typeof window !== 'undefined' && window.innerWidth <= 768)
@@ -97,6 +111,19 @@
       }
       totalPriority = fetchedPriority
       setPriorityInput(totalPriority)
+
+      try {
+        const lifecycle = await pluginInstance.docRepository.getDocLifecycleAttrs(targetDocId)
+        if (targetDocId === docId) {
+          docLifecycleState = lifecycle.state
+          docPriorityLocked = Boolean(lifecycle.meta?.lock)
+          docDeepReadCount = lifecycle.meta?.deepReadCount || 0
+        }
+      } catch {
+        docLifecycleState = "reading"
+        docPriorityLocked = false
+        docDeepReadCount = 0
+      }
 
       try {
         roamingCount = await reviewer.getRoamingCount(targetDocId)
@@ -166,6 +193,49 @@
     void persistPriority(v)
   }
 
+  async function handleToggleDocPin() {
+    if (!docId || quickActionBusy) return
+    quickActionBusy = true
+    try {
+      const res = await pluginInstance.priorityEvolutionService.toggleDocLock(docId)
+      docPriorityLocked = res.locked
+      showMessage(
+        res.locked ? "已锁定该文档优先级（自动对齐/饱和衰减/AI 批量调整将自动跳过）" : "已取消该文档优先级锁定",
+        2500,
+        "info"
+      )
+    } catch (error: any) {
+      showMessage("切换文档锁定失败: " + (error?.message || error), 3000, "error")
+    } finally {
+      quickActionBusy = false
+    }
+  }
+
+  async function handleQuickFeedback(action: QuickFeedbackAction) {
+    if ($isLocked || !docId || quickActionBusy) return
+    quickActionBusy = true
+    try {
+      const res = await pluginInstance.priorityEvolutionService.applyQuickFeedback(docId, action)
+      totalPriority = res.priority
+      setPriorityInput(res.priority)
+      docLifecycleState = res.state
+      dispatch("priorityChange", { docId, priority: res.priority, delta: res.delta })
+      dispatch("quickFeedback", { docId, action, result: res })
+      const tips: Record<QuickFeedbackAction, string> = {
+        pin_boost: `已重点提权至 ${res.priority.toFixed(2)}`,
+        useful: `已小幅提权至 ${res.priority.toFixed(2)}`,
+        deprioritize: `已下调优先级至 ${res.priority.toFixed(2)}`,
+        evergreen: "已标记为常青查阅（低频回看）",
+        archive: "已归档并移出高频漫游",
+      }
+      showMessage(tips[action], 2200, "info")
+    } catch (error: any) {
+      showMessage("快捷反馈失败: " + (error?.message || error), 3000, "error")
+    } finally {
+      quickActionBusy = false
+    }
+  }
+
   async function handlePriorityInput() {
     editingPriority = false
     const newValue = parseFloat(priorityInputValue)
@@ -186,12 +256,21 @@
   >
     <div class="title-left">
       <h3>文档优先级 {forceExpanded ? '' : (isCollapsed ? '▼' : '▲')}</h3>
-      <button class="lock-btn" on:click|stopPropagation={toggleLock} title={$isLocked ? '点击解锁编辑' : '点击锁定编辑'}>
+      <button class="lock-btn" on:click|stopPropagation={toggleLock} title={$isLocked ? '点击解锁面板编辑' : '点击锁定面板编辑'}>
         {#if $isLocked}
           🔒
         {:else}
           🔓
         {/if}
+      </button>
+      <button
+        class="doc-pin-btn"
+        class:pinned={docPriorityLocked}
+        on:click|stopPropagation={handleToggleDocPin}
+        disabled={quickActionBusy}
+        title={docPriorityLocked ? '当前文档优先级已锁定（点击取消锁定）' : '锁定当前文档优先级，免受自动对齐与AI批量覆盖'}
+      >
+        {docPriorityLocked ? '📌' : '📍'}
       </button>
     </div>
     <div class="priority-edit-row">
@@ -226,6 +305,16 @@
       <div class="roaming-count-section">
         <div class="roaming-last roaming-doc" title="展卷乃无言的情意，也是命中注定的机遇，穿越星辰大海来见你，三秋霜雪印马蹄。">
           当前漫游文档：{roamingDocTitle}
+        </div>
+        <div class="quick-feedback-bar" title="阅读后快捷反馈（同时作为在线偏好学习信号）">
+          <button class="qf-btn" on:click={() => handleQuickFeedback("pin_boost")} disabled={$isLocked || quickActionBusy} title="优先级 +1.5">🔥 +1.5</button>
+          <button class="qf-btn" on:click={() => handleQuickFeedback("useful")} disabled={$isLocked || quickActionBusy} title="优先级 +0.5">👍 +0.5</button>
+          <button class="qf-btn" on:click={() => handleQuickFeedback("deprioritize")} disabled={$isLocked || quickActionBusy} title="优先级 -1.0">😴 -1.0</button>
+          <button class="qf-btn" on:click={() => handleQuickFeedback("evergreen")} disabled={$isLocked || quickActionBusy} title="转为常青低频回看">🌿 常青</button>
+          <button class="qf-btn" on:click={() => handleQuickFeedback("archive")} disabled={$isLocked || quickActionBusy} title="标记已消化归档，移出高频漫游">✅ 归档</button>
+        </div>
+        <div class="roaming-last">
+          状态：{stateLabels[docLifecycleState]}{docDeepReadCount > 0 ? ` · 深读 ${docDeepReadCount} 轮` : ''}{docPriorityLocked ? ' · 📌已锁定' : ''}
         </div>
         <div class="roaming-last">
           漫游方式：{roamingMode}
@@ -359,6 +448,53 @@
   .lock-btn:hover {
     opacity: 1;
     background-color: var(--b3-theme-surface-light);
+  }
+
+  .doc-pin-btn {
+    background: none;
+    border: 1px solid transparent;
+    cursor: pointer;
+    font-size: 13px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    opacity: 0.65;
+    transition: all 0.15s ease;
+  }
+
+  .doc-pin-btn:hover,
+  .doc-pin-btn.pinned {
+    opacity: 1;
+    border-color: var(--b3-theme-primary);
+    background-color: var(--b3-theme-surface);
+  }
+
+  .quick-feedback-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin: 2px 0 6px 0;
+    width: 100%;
+  }
+
+  .qf-btn {
+    padding: 2px 6px;
+    font-size: 11px;
+    border-radius: 999px;
+    border: 1px solid var(--b3-border-color);
+    background: var(--b3-theme-surface);
+    color: var(--b3-theme-on-surface);
+    cursor: pointer;
+    transition: border-color 0.15s ease, transform 0.15s ease;
+  }
+
+  .qf-btn:hover:not(:disabled) {
+    border-color: var(--b3-theme-primary);
+    transform: translateY(-1px);
+  }
+
+  .qf-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 
   .priority-btn:disabled,

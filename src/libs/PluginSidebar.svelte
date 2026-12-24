@@ -6,12 +6,25 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte"
   import * as SiyuanApi from "siyuan"
-  import { openMobileFileById, openTab, showMessage } from "siyuan"
+  import { Dialog, openMobileFileById, openTab, showMessage } from "siyuan"
   import RandomDocPlugin from "../index"
   import { storeName } from "../Constants"
   import RandomDocConfig, { FilterMode, ReviewMode } from "../models/RandomDocConfig"
   import IncrementalReviewer from "../service/IncrementalReviewer"
-  import RecommendationService, { buildRecommendationConfig } from "../service/RecommendationService"
+  import RecommendationService, { buildRecommendationConfig, type RecommendationItem } from "../service/RecommendationService"
+  import FeedbackTracker from "../service/FeedbackTracker"
+  import { RoamingEngine } from "../service/RoamingEngine"
+  import {
+    computeDampedPriorityAlignment,
+    getRoamPreset,
+    ROAM_PRESET_LIST,
+  } from "../domain/reranker"
+  import {
+    EMBEDDING_NOT_CONFIGURED_CODE,
+    type FeatureVector6,
+    type GraduationHint,
+    type RoamPresetId,
+  } from "../domain/types"
   import WorkspaceWordCountService, {
     type WorkspaceWordCountSnapshot,
   } from "../service/WorkspaceWordCountService"
@@ -20,6 +33,9 @@
   import PageUtil from "../utils/pageUtil"
   import MetricsPanel from "./MetricsPanel.svelte"
   import PriorityBarChart from "./PriorityBarChart.svelte"
+  import PairwiseTriageModal from "./dialogs/PairwiseTriageModal.svelte"
+  import PriorityDiffPreview from "./dialogs/PriorityDiffPreview.svelte"
+  import type { PriorityChangeEntry, UndoSnapshotSource } from "../domain/types"
 
   export let pluginInstance: RandomDocPlugin
 
@@ -104,11 +120,21 @@
   let draggedIndex = -1
   let dragOverIndex = -1
 
-  // 推荐相关状态
+  // 推荐与 Phase 1 引擎状态
   let recommendationService: RecommendationService | null = null
+  let roamingEngine: RoamingEngine | null = null
+  let feedbackTracker: FeedbackTracker | null = null
   let recommendLoading = false
-  let recommendations: Array<{ id: string; title: string; score: number; anchors: string[] }> = []
+  let recommendations: RecommendationItem[] = []
   let recommendError = ""
+  let recommendRefreshToken = 0
+  let roamSessionToken = 0
+  let roamPreset: RoamPresetId = "balanced"
+  let roamTemperature = 0.55
+  let graduationHint: GraduationHint | null = null
+  let rippleProposals: PriorityChangeEntry[] = []
+  let rippleHintText = ""
+  let priorInitLoading = false
   let recommendRecentCount = 3
   let recommendTopCount = 2
   let recommendTopK = 8
@@ -117,14 +143,12 @@
   let aligningRecommendationPriority = false
   let autoAlignRecommendationPriority = false
   const priorityAlignHelpText = `
-优先级对齐，是将智能推荐的文档的优先级数值分布调整为与相关性百分比值的分布一致，并保持极值不变。
-调整方法大致为将相关性值归一化，再反归一化为优先级的值。
-如果您的思源的文档数量很多，不可能逐一自行调整优先级，这个功能可大大加快您对众多文档的优先级管理。
-具体数值调整的算法：
-①. 设推荐的文档数量为x，找到列表所有文档中原先的优先级的最大值d与最小值s，如果d-s小于3，则增加d减小s，使d-s=3，如果d-s大于或等于3，则d和s都不变，称d-s为极差。
-②. 将推荐文档的相关性数值归一化，设推荐文档的相关性从小到大为r1,r2,...,rx，归一化公式：ki=(ri-r1)/(rx-r1)得到k1，k2,...,kx值，一定有：k1=0，kx=1。
-③. 将k1，k2,...,kx反归一化，算法是②的逆向操作，最小值是s，最大值是d，得到t1,t2...,tx，这样就得到了极差不变，分布与相关性一致的数据
-④. 更新优先级，相关性最小的文档优先级更新为t1，第二小的文档优先级更新为t2，...，相关性最大的文档的优先级更新为tx。
+阻尼软对齐（Damped EMA Alignment）：
+依据当前推荐列表的综合相关性，对未锁定文档的优先级施加温和、渐进的正向牵引，避免旧版暴力拉伸把排名靠后的高相关文档砸到低分。
+具体机制：
+①. 自动跳过用户已锁定（🔒）的文档，保护主观定权。
+②. 采用指数移动平均阻尼更新：P_new = 0.75 × P_old + 0.25 × P_target。
+③. 单次最大调整幅度封顶 ±0.8，只温和提升真正相关的文档，不误伤其他文档。
   `.trim()
 
   type FilterHistoryState = {
@@ -268,6 +292,9 @@
     const command = event.detail?.cmd
     if (typeof command === "string" && isWorkspaceContentChange(command)) {
       scheduleWorkspaceWordCountRefresh()
+      if (command.toLowerCase() === "transactions" && currentRndId && feedbackTracker) {
+        feedbackTracker.markDocumentEdited(currentRndId)
+      }
     }
   }
 
@@ -308,11 +335,184 @@
     return value.toLocaleString("zh-CN")
   }
 
+  const ensureRoamingEngine = () => {
+    if (!roamingEngine) {
+      roamingEngine = pluginInstance.roamingEngine ?? new RoamingEngine(pluginInstance)
+    }
+    return roamingEngine
+  }
+
+  const ensureFeedbackTracker = () => {
+    if (!feedbackTracker) {
+      feedbackTracker = new FeedbackTracker({
+        docRepo: pluginInstance.docRepository,
+        banditStore: pluginInstance.banditStore,
+        getDocMarkdown: (id) => pluginInstance.kernelApi.getDocMarkdown(id),
+        onGraduationHint: (hint) => {
+          graduationHint = hint
+        },
+      })
+    }
+    return feedbackTracker
+  }
+
   const ensureRecommendationService = () => {
     if (!recommendationService) {
       recommendationService = new RecommendationService(pluginInstance)
     }
     return recommendationService
+  }
+
+  const selectRoamPreset = async (presetId: RoamPresetId) => {
+    const preset = getRoamPreset(presetId)
+    roamPreset = preset.id
+    roamTemperature = preset.defaultTemperature
+    if (storeConfig) {
+      storeConfig.roamPreset = roamPreset
+      storeConfig.roamTemperature = roamTemperature
+      await pluginInstance.saveData(storeName, storeConfig)
+    }
+    void refreshRecommendations()
+  }
+
+  const onRoamTemperatureChange = async () => {
+    roamTemperature = Math.max(0.05, Math.min(2.0, Number(roamTemperature) || 0.55))
+    if (storeConfig) {
+      storeConfig.roamTemperature = roamTemperature
+      await pluginInstance.saveData(storeName, storeConfig)
+    }
+  }
+
+  const openPairwiseTriageModal = async () => {
+    const reviewer = await ensureReviewer()
+    const filterCondition = await reviewer.buildFilterCondition(storeConfig)
+    const dialog = new Dialog({
+      title: "⚡ 闪电理货（A/B 相对对比）",
+      content: `<div id="roam-pairwise-modal-host"></div>`,
+      width: pluginInstance.isMobile ? "94vw" : "760px",
+      destroyCallback: () => {
+        comp?.$destroy()
+      },
+    })
+    const host = dialog.element.querySelector("#roam-pairwise-modal-host") as HTMLElement
+    const comp = new PairwiseTriageModal({
+      target: host,
+      props: {
+        pluginInstance,
+        evolutionService: pluginInstance.priorityEvolutionService,
+        filterCondition,
+        dialog,
+        onApplied: async () => {
+          await refreshCurrentDocPriority()
+          await refreshPriorityBarPoints()
+          if (currentTabKey === "priority") await loadPriorityList()
+          void refreshRecommendations()
+        },
+      },
+    })
+  }
+
+  const openDiffPreviewDialog = (params: {
+    initialTab: "preview" | "history"
+    title: string
+    source?: UndoSnapshotSource
+    description?: string
+    entries?: PriorityChangeEntry[]
+  }) => {
+    const dialog = new Dialog({
+      title: params.title,
+      content: `<div id="roam-diff-preview-host"></div>`,
+      width: pluginInstance.isMobile ? "94vw" : "740px",
+      destroyCallback: () => {
+        comp?.$destroy()
+      },
+    })
+    const host = dialog.element.querySelector("#roam-diff-preview-host") as HTMLElement
+    const comp = new PriorityDiffPreview({
+      target: host,
+      props: {
+        evolutionService: pluginInstance.priorityEvolutionService,
+        initialTab: params.initialTab,
+        title: params.title,
+        source: params.source ?? "prior_init",
+        description: params.description ?? "批量优先级调整",
+        entries: params.entries ?? [],
+        dialog,
+        onChanged: async () => {
+          rippleProposals = []
+          rippleHintText = ""
+          await refreshCurrentDocPriority()
+          await refreshPriorityBarPoints()
+          if (currentTabKey === "priority") await loadPriorityList()
+          void refreshRecommendations()
+        },
+      },
+    })
+  }
+
+  const triggerStructuralPriorInit = async () => {
+    if (priorInitLoading) return
+    priorInitLoading = true
+    try {
+      const reviewer = await ensureReviewer()
+      const filterCondition = await reviewer.buildFilterCondition(storeConfig)
+      const proposals = await pluginInstance.priorityEvolutionService.buildStructuralPriorProposals(filterCondition)
+      if (proposals.length === 0) {
+        showMessage("当前筛选范围内没有可由目录/标签/双链先验初始化的默认 5.0 文档", 3500, "info")
+        return
+      }
+      openDiffPreviewDialog({
+        initialTab: "preview",
+        title: "🕸️ 结构先验初始化预览",
+        source: "prior_init",
+        description: `基于目录/标签/双链先验初始化（共候选 ${proposals.length} 篇）`,
+        entries: proposals,
+      })
+    } catch (error: any) {
+      pluginInstance.logger.error("构建结构先验提案失败", error)
+      showMessage("先验计算失败: " + (error?.message || error), 3500, "error")
+    } finally {
+      priorInitLoading = false
+    }
+  }
+
+  const openUndoHistoryDialog = () => {
+    openDiffPreviewDialog({
+      initialTab: "history",
+      title: "↩️ 批量操作撤销历史",
+    })
+  }
+
+  const openRipplePreviewDialog = () => {
+    if (rippleProposals.length === 0) return
+    openDiffPreviewDialog({
+      initialTab: "preview",
+      title: "🌊 邻域涟漪联动预览",
+      source: "ripple",
+      description: rippleHintText || "邻域涟漪优先级联动",
+      entries: rippleProposals,
+    })
+  }
+
+  const applyGraduationAction = async (action: "evergreen" | "done" | "dismiss") => {
+    const hint = graduationHint
+    graduationHint = null
+    if (!hint || action === "dismiss") return
+    try {
+      await pluginInstance.docRepository.updateDocLifecycleAttrs(hint.docId, {
+        state: action,
+      })
+      showMessage(
+        action === "done" ? "已归档并移出高频漫游队列" : "已转为常青查阅（低频回看）",
+        2500,
+        "info"
+      )
+      await refreshFilteredDocCount()
+      void refreshRecommendations()
+    } catch (error: any) {
+      pluginInstance.logger.error("更新文档生命周期状态失败", error)
+      showMessage("状态更新失败: " + (error?.message || error), 3000, "error")
+    }
   }
 
   const resetAllVisitCounts = async () => {
@@ -328,6 +528,11 @@
     recommendMaxCandidates = cfg.maxCandidates
     recommendMaxParagraphs = cfg.maxParagraphs
     autoAlignRecommendationPriority = !!storeConfig?.autoAlignRecommendationPriority
+    roamPreset = getRoamPreset(storeConfig?.roamPreset).id
+    roamTemperature =
+      typeof storeConfig?.roamTemperature === "number" && Number.isFinite(storeConfig.roamTemperature)
+        ? storeConfig.roamTemperature
+        : getRoamPreset(roamPreset).defaultTemperature
   }
 
   const persistRecommendationConfig = async () => {
@@ -351,6 +556,7 @@
   }
 
   const refreshRecommendations = async () => {
+    const token = ++recommendRefreshToken
     recommendLoading = true
     recommendError = ""
     try {
@@ -362,20 +568,36 @@
       cfg.topK = recommendTopK
       cfg.maxCandidates = recommendMaxCandidates
       cfg.maxParagraphs = recommendMaxParagraphs
-      recommendations = await service.getRecommendations({
+      const nextRecommendations = await service.getRecommendations({
         reviewer,
-        config: cfg
+        config: cfg,
+        mainConfig: storeConfig,
+        presetId: roamPreset,
       })
+      if (token !== recommendRefreshToken) {
+        return
+      }
+      recommendations = nextRecommendations
       if (recommendations.length === 0) {
         recommendError = "暂无推荐，请先多漫游几篇文档"
       } else if (autoAlignRecommendationPriority && !aligningRecommendationPriority) {
         await alignRecommendationPriorities(true)
       }
     } catch (error: any) {
-      pluginInstance.logger.error("刷新推荐失败", error)
-      recommendError = error?.message || "推荐失败"
+      if (token !== recommendRefreshToken) {
+        return
+      }
+      recommendations = []
+      if (error?.code === EMBEDDING_NOT_CONFIGURED_CODE) {
+        recommendError = error.message
+      } else {
+        pluginInstance.logger.error("刷新推荐失败", error)
+        recommendError = error?.message || "推荐失败"
+      }
     } finally {
-      recommendLoading = false
+      if (token === recommendRefreshToken) {
+        recommendLoading = false
+      }
     }
   }
 
@@ -397,45 +619,39 @@
       const priorityMap = new Map<string, number>()
       priorityResults.forEach((item) => priorityMap.set(item.docId, item.priority))
 
-      const priorityValues = docIds.map((id) => priorityMap.get(id) ?? 5.0)
-      if (priorityValues.length === 0) {
-        showMessage("未获取到可对齐的优先级数据", 3000, "info")
-        return
-      }
+      // 使用阻尼软对齐（Damped EMA），通过 PriorityEvolutionService 自动打 Undo 快照
+      const aligned = computeDampedPriorityAlignment(
+        recommendations.map((item) => ({
+          docId: item.id,
+          currentPriority: priorityMap.get(item.id) ?? item.priority ?? 5.0,
+          score: item.score,
+          locked: item.meta?.lock === true,
+        })),
+        { alpha: 0.25, maxDelta: 0.8 }
+      )
 
-      let minPriority = Math.min(...priorityValues)
-      let maxPriority = Math.max(...priorityValues)
-      if (!isFinite(minPriority) || !isFinite(maxPriority)) {
-        showMessage("优先级数据异常，无法对齐", 3000, "error")
-        return
-      }
+      const recTitleMap = new Map(recommendations.map((r) => [r.id, r]))
+      const entries: PriorityChangeEntry[] = aligned
+        .filter((item) => !item.skipped)
+        .map((item) => {
+          const rec = recTitleMap.get(item.docId)
+          return {
+            docId: item.docId,
+            title: rec?.title || item.docId,
+            beforePriority: item.beforePriority,
+            afterPriority: item.afterPriority,
+            beforeMeta: rec?.meta,
+            afterMeta: rec?.meta ? { ...rec.meta, mu: item.afterPriority } : { mu: item.afterPriority },
+            reason: `阻尼软对齐（综合分 ${((rec?.score ?? 0) * 100).toFixed(1)}%）`,
+            locked: rec?.meta?.lock === true,
+            selected: true,
+          }
+        })
 
-      const currentRange = maxPriority - minPriority
-      if (currentRange < 3) {
-        const expand = (3 - currentRange) / 2
-        minPriority -= expand
-        maxPriority += expand
-      }
-      const targetRange = maxPriority - minPriority
-
-      const sortedByScore = [...recommendations].sort((a, b) => a.score - b.score)
-      const minScore = sortedByScore[0].score
-      const maxScore = sortedByScore[sortedByScore.length - 1].score
-      const scoreRange = maxScore - minScore
-
-      // 按相关性分布映射到扩展后的优先级区间，极值保持并拉伸到至少 3 的跨度
-      const normalized = sortedByScore.map((item) => ({
-        id: item.id,
-        normalized: scoreRange === 0 ? 0.5 : (item.score - minScore) / scoreRange,
-      }))
-
-      const clamp = (v: number) => Math.max(0, Math.min(10, v))
-      const targetPriorities = normalized.map(({ id, normalized }) => ({
-        docId: id,
-        priority: clamp(minPriority + targetRange * normalized),
-      }))
-
-      await reviewer.batchUpdateDocPriorities(targetPriorities)
+      const applyRes = await pluginInstance.priorityEvolutionService.applyPriorityChanges(entries, {
+        source: "damped_align",
+        description: `阻尼软对齐 ${entries.length} 篇推荐文档`,
+      })
 
       await refreshPriorityBarPoints()
       if (currentTabKey === "priority") {
@@ -445,7 +661,13 @@
         await refreshCurrentDocPriority()
       }
       if (!silent) {
-        showMessage("已根据推荐相关性对齐优先级", 3000, "info")
+        showMessage(
+          applyRes.appliedCount > 0
+            ? `已阻尼软对齐 ${applyRes.appliedCount} 篇推荐文档优先级（可一键撤销）`
+            : "当前推荐文档优先级已处于合理区间，无需调整",
+          3000,
+          "info"
+        )
       }
     } catch (error: any) {
       pluginInstance.logger.error("推荐优先级对齐失败", error)
@@ -897,13 +1119,36 @@ const sortHistory = (items: FilterHistoryItem[]) =>
     }
   }
 
-  const handlePanelPriorityChange = (e: CustomEvent<{ docId?: string; priority: number }>) => {
+  const handlePanelPriorityChange = (e: CustomEvent<{ docId?: string; priority: number; delta?: number }>) => {
     const updatedPriority = e.detail?.priority
     const targetDocId = e.detail?.docId || currentRndId
     if (typeof updatedPriority !== "number" || !Number.isFinite(updatedPriority)) return
 
     if (targetDocId === currentRndId) {
+      const delta = typeof e.detail?.delta === "number" ? e.detail.delta : updatedPriority - currentDocPriority
       currentDocPriority = updatedPriority
+      if (targetDocId && Math.abs(delta) >= 0.05) {
+        void ensureFeedbackTracker().recordManualPriorityAdjustment(targetDocId, delta)
+      }
+      if (targetDocId && Math.abs(delta) >= 1.5) {
+        void (async () => {
+          try {
+            const reviewer = await ensureReviewer()
+            const filterCondition = await reviewer.buildFilterCondition(storeConfig)
+            const proposals = await pluginInstance.priorityEvolutionService.buildRippleProposals(
+              targetDocId,
+              delta,
+              filterCondition
+            )
+            if (proposals.length > 0) {
+              rippleProposals = proposals
+              rippleHintText = `《${currentRoamingDocTitle}》变动 ${delta > 0 ? "+" : ""}${delta.toFixed(1)}，发现 ${proposals.length} 篇双链/子文档可温和联动`
+            }
+          } catch {
+            // Non-fatal ripple discovery
+          }
+        })()
+      }
     }
     if (targetDocId && priorityBarPoints.length > 0) {
       priorityBarPoints = priorityBarPoints.map((point) =>
@@ -914,6 +1159,13 @@ const sortHistory = (items: FilterHistoryItem[]) =>
       priorityList = priorityList
         .map((item) => (item.id === targetDocId ? { ...item, priority: updatedPriority } : item))
         .sort((a, b) => b.priority - a.priority)
+    }
+  }
+
+  const handlePanelQuickFeedback = async (e: CustomEvent<{ docId: string; action: string }>) => {
+    if (e.detail?.action === "archive" || e.detail?.action === "evergreen") {
+      await refreshFilteredDocCount()
+      void refreshRecommendations()
     }
   }
 
@@ -1068,16 +1320,18 @@ const sortHistory = (items: FilterHistoryItem[]) =>
     priorityList = []
     try {
       const reviewer = await ensureReviewer()
-      const priorityData = await reviewer.getPriorityList(storeConfig)
-      const visited = await reviewer.getVisitedDocs(storeConfig)
+      const [priorityData, visited] = await Promise.all([
+        reviewer.getPriorityList(storeConfig),
+        reviewer.getVisitedDocs(storeConfig),
+      ])
       const visitedSet = new Set(visited.map((v) => v.id))
-      const withTitle = await Promise.all(
-        priorityData.map(async (item) => {
-          const title = (await pluginInstance.kernelApi.getDocTitle(item.id)) || "(无标题)"
-          return { ...item, title, visited: visitedSet.has(item.id) }
-        }),
-      )
-      priorityList = withTitle.sort((a, b) => b.priority - a.priority)
+      priorityList = priorityData
+        .map((item) => ({
+          ...item,
+          title: item.title || "(无标题)",
+          visited: visitedSet.has(item.id),
+        }))
+        .sort((a, b) => b.priority - a.priority)
     } catch (error) {
       pluginInstance.logger.error("加载优先级列表失败", error)
       showMessage("加载优先级列表失败: " + error.message, 3000, "error")
@@ -1178,36 +1432,65 @@ const sortHistory = (items: FilterHistoryItem[]) =>
     return PageUtil.getPageIdSync()
   }
 
-  const openRecommendationDoc = async (docId: string) => {
+  const runBackgroundPostRoamRefresh = (sessionToken: number) => {
+    void (async () => {
+      try {
+        await refreshPriorityBarPoints()
+        if (sessionToken !== roamSessionToken) return
+        if (currentTabKey === "priority") {
+          await loadPriorityList()
+        } else if (currentTabKey === "visited") {
+          await loadVisitedDocs()
+        } else if (currentTabKey === "roamingCount") {
+          await loadRoamingCountList()
+        }
+        if (sessionToken !== roamSessionToken) return
+        await refreshRecommendations()
+      } catch (error) {
+        pluginInstance.logger.error("后台刷新侧栏漫游视图失败", error)
+      }
+    })()
+  }
+
+  const openRecommendationDoc = async (docId: string, recItem?: RecommendationItem) => {
+    const sessionToken = ++roamSessionToken
     try {
       const reviewer = await ensureReviewer()
       currentRndId = docId
       const blockResult = await pluginInstance.kernelApi.getBlockByID(docId)
       currentRoamingDocTitle = resolveDocTitleFromBlock(blockResult, docId)
-      currentRoamingMode = "手动漫游"
-      currentRoamingProbability = "无"
+      currentRoamingMode = recItem ? "智能推荐" : "手动漫游"
+      currentRoamingProbability = recItem ? `${(recItem.score * 100).toFixed(1)}%` : "无"
+
+      // 优先立即打开文档，避免被侧栏图表和推荐刷新阻塞
+      await openDoc(docId)
+
+      // 静默结算上一篇会话并开启当前文档阅读追踪
+      const features: FeatureVector6 = recItem?.features ?? [0.5, 0.5, 0.2, 0.5, 0.5, 0.5]
+      void ensureFeedbackTracker().startSession({
+        docId,
+        features,
+        clickedFromRecommendation: Boolean(recItem),
+        enableAutoEvolution: storeConfig?.enableAutoLifecycleEvolution !== false,
+      })
+
       if (storeConfig) {
         ;(storeConfig as any).currentRndId = docId
         await pluginInstance.saveData(storeName, storeConfig)
       }
-      await refreshCurrentDocPriority()
-      await reviewer.recordVisitAndRoam(docId)
-      const total = await reviewer.getTotalDocCount(storeConfig)
-      const visitedCount = await reviewer.getVisitedCount(storeConfig)
+      await Promise.all([refreshCurrentDocPriority(), reviewer.recordVisitAndRoam(docId)])
+      if (sessionToken !== roamSessionToken) return
+
+      const [total, visitedCount] = await Promise.all([
+        reviewer.getTotalDocCount(storeConfig),
+        reviewer.getVisitedCount(storeConfig),
+      ])
+      if (sessionToken !== roamSessionToken) return
       filteredDocCount = total
       visitedDocCount = visitedCount
       remainingDocCount = Math.max(total - visitedCount, 0)
-      await refreshPriorityBarPoints()
-      if (currentTabKey === "priority") {
-        await loadPriorityList()
-      }
-      if (currentTabKey === "visited") {
-        await loadVisitedDocs()
-      }
-      if (currentTabKey === "roamingCount") {
-        await loadRoamingCountList()
-      }
-      await openDoc(docId)
+
+      runBackgroundPostRoamRefresh(sessionToken)
     } catch (error: any) {
       pluginInstance.logger.error("打开推荐文档失败", error)
       showMessage("打开推荐文档失败: " + (error?.message || error), 3000, "error")
@@ -1254,21 +1537,27 @@ const sortHistory = (items: FilterHistoryItem[]) =>
         return
       }
 
-      const result = await reviewer.getRandomDoc(storeConfig)
-      if (typeof result === "object" && result !== null && "docId" in result) {
-        newDocId = result.docId as string
-        isAbsolutePriority = !!result.isAbsolutePriority
-      } else {
-        newDocId = result as string
-      }
-
-      if (!newDocId) {
-        await resetAllVisitCounts()
-        setTimeout(doIncrementalRandomDoc, 300)
-        return
-      }
+      const engine = ensureRoamingEngine()
+      const selection = await engine.selectNextDoc({
+        reviewer,
+        mainConfig: {
+          ...storeConfig,
+          roamPreset,
+          roamTemperature,
+        },
+        recommendConfig: {
+          recentAnchorCount: recommendRecentCount,
+          topAnchorCount: recommendTopCount,
+          topK: recommendTopK,
+          maxCandidates: recommendMaxCandidates,
+          maxParagraphs: recommendMaxParagraphs,
+        },
+      })
+      newDocId = selection.docId
+      isAbsolutePriority = selection.isAbsolutePriority
 
       currentRndId = newDocId
+      const sessionToken = ++roamSessionToken
       const blockResult = await pluginInstance.kernelApi.getBlockByID(currentRndId)
       if (!blockResult) {
         showMessage("文档不存在或已删除", 3000, "error")
@@ -1276,50 +1565,45 @@ const sortHistory = (items: FilterHistoryItem[]) =>
         return
       }
 
-      await refreshCurrentDocPriority()
-
-      const selectionProbability = (() => {
-        try {
-          const val = reviewer.getLastSelectionProbability()
-          return `${val.toFixed(4)}%`
-        } catch {
-          return "计算出错"
-        }
-      })()
-
-      const visitedCount = await reviewer.getVisitedCount(storeConfig)
-      const remainingCount = total - visitedCount
+      const activePreset = getRoamPreset(selection.presetId)
       currentRoamingDocTitle = resolveDocTitleFromBlock(blockResult, currentRndId)
-      currentRoamingMode = isAbsolutePriority ? "绝对优先级" : "优先级概率"
-      currentRoamingProbability = isAbsolutePriority ? "无" : selectionProbability
-      visitedDocCount = visitedCount
-      remainingDocCount = Math.max(remainingCount, 0)
-      filteredDocCount = total
+      currentRoamingMode = isAbsolutePriority
+        ? `${activePreset.icon} ${activePreset.label}（精选最高）`
+        : `${activePreset.icon} ${activePreset.label}（温度 ${roamTemperature.toFixed(2)}）`
+      currentRoamingProbability = `${selection.probability.toFixed(2)}%`
+
+      // 优先非阻塞打开目标文档，让阅读体验毫秒级响应
+      await openDoc(currentRndId)
+
+      // 静默结算上一篇阅读反馈并开始追踪新文档
+      void ensureFeedbackTracker().startSession({
+        docId: currentRndId,
+        features: selection.features,
+        clickedFromRecommendation: false,
+        enableAutoEvolution: storeConfig?.enableAutoLifecycleEvolution !== false,
+      })
 
       if (storeConfig) {
         ;(storeConfig as any).currentRndId = currentRndId
         await pluginInstance.saveData(storeName, storeConfig)
       }
 
-      try {
-        await reviewer.incrementRoamingCount(currentRndId)
-      } catch (error) {
-        pluginInstance.logger.error("增加漫游次数失败", error)
-      }
+      const [, visitedCount] = await Promise.all([
+        refreshCurrentDocPriority(),
+        reviewer.getVisitedCount(storeConfig),
+        reviewer.incrementRoamingCount(currentRndId).catch((error) => {
+          pluginInstance.logger.error("增加漫游次数失败", error)
+        }),
+      ])
+      if (sessionToken !== roamSessionToken) return
 
-      await refreshPriorityBarPoints()
-      if (currentTabKey === "priority") {
-        await loadPriorityList()
-      }
-      if (currentTabKey === "visited") {
-        await loadVisitedDocs()
-      }
-      if (currentTabKey === "roamingCount") {
-        await loadRoamingCountList()
-      }
-      await refreshRecommendations()
+      const remainingCount = total - visitedCount
+      visitedDocCount = visitedCount
+      remainingDocCount = Math.max(remainingCount, 0)
+      filteredDocCount = total
 
-      await openDoc(currentRndId)
+      // 侧栏点图、列表与思源 Embedding 智能推荐转为后台异步刷新
+      runBackgroundPostRoamRefresh(sessionToken)
     } catch (error: any) {
       pluginInstance.logger.error("漫游失败", error)
       showMessage("漫游失败: " + (error?.message || error), 3000, "error")
@@ -1397,6 +1681,11 @@ const sortHistory = (items: FilterHistoryItem[]) =>
   })
 
   onDestroy(() => {
+    if (feedbackTracker) {
+      void feedbackTracker.settleCurrentSession({
+        enableAutoEvolution: storeConfig?.enableAutoLifecycleEvolution !== false,
+      })
+    }
     workspaceWordCountDestroyed = true
     workspaceWordCountQueued = false
     if (workspaceWordCountTimer) {
@@ -1633,15 +1922,70 @@ const sortHistory = (items: FilterHistoryItem[]) =>
             visitedDocCount={visitedDocCount}
             remainingDocCount={remainingDocCount}
             on:priorityChange={handlePanelPriorityChange}
+            on:quickFeedback={handlePanelQuickFeedback}
           />
         {:else if priorityInfoLoading}
           <div class="placeholder">正在加载文档优先级...</div>
         {:else}
           <div class="placeholder">点击下方“继续漫游”后，将显示当前文档优先级与漫游信息。</div>
         {/if}
+
+        {#if graduationHint}
+          <div class="graduation-hint-bar">
+            <span class="graduation-hint-text">✨ {graduationHint.reason}，建议更新状态：</span>
+            <div class="graduation-hint-actions">
+              <button class="secondary-button mini-chip-btn" on:click={() => applyGraduationAction("evergreen")}>常青查阅</button>
+              <button class="secondary-button mini-chip-btn" on:click={() => applyGraduationAction("done")}>归档移出</button>
+              <button class="secondary-button mini-chip-btn" on:click={() => applyGraduationAction("dismiss")}>暂不</button>
+            </div>
+          </div>
+        {/if}
+
+        {#if rippleProposals.length > 0}
+          <div class="graduation-hint-bar">
+            <span class="graduation-hint-text">🌊 {rippleHintText}</span>
+            <div class="graduation-hint-actions">
+              <button class="secondary-button mini-chip-btn" on:click={openRipplePreviewDialog}>预览联动</button>
+              <button class="secondary-button mini-chip-btn" on:click={() => { rippleProposals = []; rippleHintText = ""; }}>忽略</button>
+            </div>
+          </div>
+        {/if}
       </div>
 
       <div class="action-section">
+        <div class="workbench-tools-row">
+          <button class="tool-chip-btn" on:click={openPairwiseTriageModal} title="A/B 相对对比，快速拉开全库优先级梯度">⚡ 闪电理货</button>
+          <button class="tool-chip-btn" on:click={triggerStructuralPriorInit} disabled={priorInitLoading} title="按目录、标签与双链为默认 5.0 文档生成先验初始分（先预览再确认）">
+            {priorInitLoading ? "计算中..." : "🕸️ 先验初始化"}
+          </button>
+          <button class="tool-chip-btn" on:click={openUndoHistoryDialog} title="查看最近批量优先级操作并支持一键撤销">↩️ 撤销历史</button>
+        </div>
+        <div class="preset-bar" title="切换当前漫游与推荐心态">
+          {#each ROAM_PRESET_LIST as preset}
+            <button
+              class="preset-pill"
+              class:active={roamPreset === preset.id}
+              title={preset.description}
+              on:click={() => selectRoamPreset(preset.id)}
+            >
+              <span>{preset.icon}</span>
+              <span>{preset.label}</span>
+            </button>
+          {/each}
+        </div>
+        <div class="temperature-row" title="探索度越低越偏向最高分文档，越高越倾向发散漫游">
+          <span class="temperature-label">随机探索度</span>
+          <input
+            type="range"
+            min="0.05"
+            max="1.5"
+            step="0.05"
+            bind:value={roamTemperature}
+            on:change={onRoamTemperatureChange}
+            class="temperature-slider"
+          />
+          <span class="temperature-val">{roamTemperature.toFixed(2)}</span>
+        </div>
         <div class="action-buttons-row">
           <button class="primary-button" on:click={doIncrementalRandomDoc} disabled={isLoading || activeDocActionLoading}>
           {#if isLoading}
@@ -1709,13 +2053,20 @@ const sortHistory = (items: FilterHistoryItem[]) =>
                     class="recommend-title"
                     role="button"
                     tabindex="0"
-                    on:click={() => openRecommendationDoc(item.id)}
-                    on:keydown={(e) => e.key === "Enter" && openRecommendationDoc(item.id)}
+                    on:click={() => openRecommendationDoc(item.id, item)}
+                    on:keydown={(e) => e.key === "Enter" && openRecommendationDoc(item.id, item)}
                   >
                     {item.title}
                   </span>
                   <span class="recommend-score">{(item.score * 100).toFixed(1)}%</span>
                 </div>
+                {#if item.chips && item.chips.length > 0}
+                  <div class="recommend-chips">
+                    {#each item.chips as chip}
+                      <span class="recommend-chip chip-{chip.type}">{chip.label}</span>
+                    {/each}
+                  </div>
+                {/if}
                 <div class="recommend-sub">
                   <span>基准 {item.anchors.length} 篇</span>
                   <span class="recommend-id">{item.id.slice(0, 6)}...</span>
@@ -2969,5 +3320,148 @@ const sortHistory = (items: FilterHistoryItem[]) =>
 
   .recommend-id {
     font-family: monospace;
+  }
+
+  .preset-bar {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+
+  .preset-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    padding: 5px 4px;
+    font-size: 11px;
+    border-radius: 6px;
+    border: 1px solid var(--b3-border-color, var(--b3-theme-border));
+    background: var(--b3-theme-surface);
+    color: var(--b3-theme-on-surface);
+    cursor: pointer;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+  }
+
+  .preset-pill:hover {
+    border-color: var(--b3-theme-primary);
+  }
+
+  .preset-pill.active {
+    background: var(--b3-theme-primary);
+    color: var(--b3-theme-on-primary, #ffffff);
+    border-color: var(--b3-theme-primary);
+    font-weight: 600;
+  }
+
+  .temperature-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+    font-size: 11px;
+    color: var(--b3-theme-on-surface-light, var(--b3-theme-on-surface));
+  }
+
+  .temperature-label {
+    white-space: nowrap;
+  }
+
+  .temperature-slider {
+    flex: 1;
+    height: 4px;
+    cursor: pointer;
+    accent-color: var(--b3-theme-primary);
+  }
+
+  .temperature-val {
+    min-width: 28px;
+    text-align: right;
+    font-family: monospace;
+  }
+
+  .recommend-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 5px;
+  }
+
+  .recommend-chip {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 11px;
+    line-height: 1.5;
+    background: var(--b3-theme-background);
+    border: 1px solid var(--b3-border-color, var(--b3-theme-border));
+    color: var(--b3-theme-on-surface);
+  }
+
+  .recommend-chip.chip-graph,
+  .recommend-chip.chip-semantic {
+    border-color: var(--b3-theme-primary);
+    color: var(--b3-theme-primary);
+  }
+
+  .graduation-hint-bar {
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--b3-theme-primary);
+    background: var(--b3-theme-surface);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12px;
+  }
+
+  .graduation-hint-text {
+    color: var(--b3-theme-on-surface);
+  }
+
+  .graduation-hint-actions {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .mini-chip-btn {
+    padding: 2px 8px;
+    font-size: 11px;
+    min-height: 24px;
+  }
+
+  .workbench-tools-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+
+  .tool-chip-btn {
+    padding: 5px 6px;
+    font-size: 11px;
+    border-radius: 6px;
+    border: 1px solid var(--b3-border-color, var(--b3-theme-border));
+    background: var(--b3-theme-surface);
+    color: var(--b3-theme-on-surface);
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: border-color 0.15s ease;
+  }
+
+  .tool-chip-btn:hover:not(:disabled) {
+    border-color: var(--b3-theme-primary);
+    color: var(--b3-theme-primary);
+  }
+
+  .tool-chip-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
   }
 </style>

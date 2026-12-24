@@ -43,6 +43,7 @@
 import { showMessage } from "siyuan"
 import RandomDocPlugin from "../index"
 import RandomDocConfig, { FilterMode } from "../models/RandomDocConfig"
+import { SiyuanDocRepository } from "../storage/SiyuanDocRepository"
 
 export const DEFAULT_PRIORITY = 5.0
 export const MIN_PRIORITY = 0
@@ -57,6 +58,8 @@ class IncrementalReviewer {
   private storeConfig: RandomDocConfig
   /** 1.2 插件实例 */
   private pluginInstance: RandomDocPlugin
+  /** 1.2.1 高性能思源数据仓库 */
+  private docRepo: SiyuanDocRepository
   /** 1.3 调试日志函数包装 */
   private debugLog(...args: any[]) {
     if (this.pluginInstance.isDebugLogEnabled()) {
@@ -79,6 +82,7 @@ class IncrementalReviewer {
   constructor(storeConfig: RandomDocConfig, pluginInstance: RandomDocPlugin) {
     this.storeConfig = storeConfig
     this.pluginInstance = pluginInstance
+    this.docRepo = pluginInstance.docRepository || new SiyuanDocRepository(pluginInstance.kernelApi)
   }
 
   /**
@@ -341,8 +345,36 @@ class IncrementalReviewer {
     try {
       // 获取最新过滤条件
       const filterCondition = await this.buildFilterCondition(config)
-      
-      // 获取符合条件的文档总数
+
+      // 优先使用单次分页 SQL LEFT JOIN 一次性拉取文档与优先级（避免 N+1 HTTP 请求）
+      try {
+        const joinedRows = await this.docRepo.listDocsWithPriorities({ filterCondition })
+        if (joinedRows.length === 0) {
+          return []
+        }
+
+        const docsToRepair = joinedRows
+          .filter((row) => row.needsRepair)
+          .map((row) => ({ docId: row.id, priority: row.priority }))
+
+        if (docsToRepair.length > 0) {
+          this.pluginInstance.logger.warn(`发现 ${docsToRepair.length} 篇文档缺失或异常优先级，批量修复...`)
+          await this.batchUpdateDocPriorities(docsToRepair)
+        }
+
+        const priorityList = joinedRows.map((row) => ({
+          id: row.id,
+          title: row.title,
+          priority: row.priority,
+        }))
+
+        priorityList.sort((a, b) => b.priority - a.priority)
+        return priorityList
+      } catch (sqlJoinError) {
+        this.pluginInstance.logger.warn("SQL LEFT JOIN 获取优先级列表失败，回退至分页查询路径", sqlJoinError)
+      }
+
+      // 回退路径：获取符合条件的文档总数
       const totalCount = await this.getTotalDocCount(config)
       if (totalCount === 0) {
         return [];
@@ -537,6 +569,26 @@ class IncrementalReviewer {
   public async batchGetDocumentPriorities(docIds: string[]): Promise<{ docId: string, priority: number }[]> {
     if (!docIds || docIds.length === 0) {
       return []
+    }
+
+    // 优先路径：批量 SQL 查询 attributes 表，取代成百上千次并发 HTTP getBlockAttrs
+    try {
+      const sqlResults = await this.docRepo.batchGetPrioritiesBySql(docIds)
+      if (sqlResults) {
+        const docsToRepair = sqlResults
+          .filter((item) => item.needsRepair)
+          .map((item) => ({ docId: item.docId, priority: item.priority }))
+
+        if (docsToRepair.length > 0) {
+          this.pluginInstance.logger.warn(`发现 ${docsToRepair.length} 篇文档缺失或异常优先级，批量修复...`)
+          showMessage(`检测到 ${docsToRepair.length} 篇文档优先级缺失，正在初始化为默认值...`, 3000, "info")
+          await this.batchUpdateDocPriorities(docsToRepair)
+        }
+
+        return sqlResults.map((item) => ({ docId: item.docId, priority: item.priority }))
+      }
+    } catch (sqlErr) {
+      this.pluginInstance.logger.warn("批量 SQL 查询文档优先级失败，回退至批量属性接口", sqlErr)
     }
 
     const batchSize = 100
@@ -864,6 +916,13 @@ class IncrementalReviewer {
   /**
    * 6. 访问记录
    */
+
+  /**
+   * 6.1.1 公开方法：标记文档为本轮已访问（供 RoamingEngine 选文后复用）
+   */
+  public async markDocVisited(docId: string): Promise<void> {
+    await this.updateVisitCount(docId)
+  }
 
   /**
    * 6.1 更新文档的访问次数
@@ -1392,12 +1451,14 @@ class IncrementalReviewer {
             progressCallback(globalIndex + 1, totalDocCount)
           }
 
-          // 7.3.6.4 清空优先级、漫游和访问记录属性
+          // 7.3.6.4 清空优先级、生命周期、漫游和访问记录属性
           const attrsToClear = {
             "custom-priority": "",
             "custom-roaming-count": "",
             "custom-roaming-last": "",
-            "custom-visit-count": ""
+            "custom-visit-count": "",
+            "custom-roam-state": "",
+            "custom-priority-meta": "",
           }
 
           // 7.3.6.5 加入批量更新列表

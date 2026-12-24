@@ -16,6 +16,9 @@
   let autoResetOnStartup = false
   let autoReloadWhenEmpty = false
   let absolutePriorityProb = 0;
+  let roamTemperature = 0.55;
+  let enableAutoLifecycleEvolution = true;
+  let excludeDoneDocs = true;
   let enableDebugLog = false;
   
   // 渐进模式配置相关
@@ -48,14 +51,11 @@
   let recommendMaxParagraphs = 8
   let autoAlignRecommendationPriority = false
   const priorityAlignHelpText = `
-优先级对齐，是将智能推荐的文档的优先级数值分布调整为与相关性百分比值的分布一致，并保持极值不变。
-调整方法大致为将相关性值归一化，再反归一化为优先级的值。
-如果您的思源的文档数量很多，不可能逐一自行调整优先级，这个功能可大大加快您对众多文档的优先级管理。
-具体数值调整的算法：
-①. 设推荐的文档数量为x，找到列表所有文档中原先的优先级的最大值d与最小值s，如果d-s小于3，则增加d减小s，使d-s=3，如果d-s大于或等于3，则d和s都不变，称d-s为极差。
-②. 将推荐文档的相关性数值归一化，设推荐文档的相关性从小到大为r1,r2,...,rx，归一化公式：ki=(ri-r1)/(rx-r1)得到k1，k2,...,kx值，一定有：k1=0，kx=1。
-③. 将k1，k2,...,kx反归一化，算法是②的逆向操作，最小值是s，最大值是d，得到t1,t2...,tx，这样就得到了极差不变，分布与相关性一致的数据
-④. 更新优先级，相关性最小的文档优先级更新为t1，第二小的文档优先级更新为t2，...，相关性最大的文档的优先级更新为tx。
+阻尼软对齐（Damped EMA Alignment）：
+依据当前推荐列表的综合相关性，对未锁定文档的优先级施加温和、渐进的正向牵引，避免旧版暴力拉伸把排名靠后的高相关文档砸到低分。
+①. 自动跳过用户已锁定的文档。
+②. 采用阻尼更新：P_new = 0.75 × P_old + 0.25 × P_target。
+③. 单次最大调整幅度封顶 ±0.8，温和提升真正相关的文档。
   `.trim()
   const showPriorityAlignHelp = () => alert(priorityAlignHelpText)
 
@@ -66,6 +66,9 @@
       storeConfig.autoResetOnStartup = autoResetOnStartup
       storeConfig.autoReloadWhenEmpty = autoReloadWhenEmpty
       storeConfig.absolutePriorityProb = Math.max(0, Math.min(1, Number(absolutePriorityProb)))
+      storeConfig.roamTemperature = Math.max(0.05, Math.min(2.0, Number(roamTemperature) || 0.55))
+      storeConfig.enableAutoLifecycleEvolution = enableAutoLifecycleEvolution
+      storeConfig.excludeDoneDocs = excludeDoneDocs
       storeConfig.enableDebugLog = enableDebugLog
       storeConfig.recentAnchorCount = Number(recommendRecentCount) || 1
       storeConfig.topAnchorCount = Number(recommendTopCount) || 1
@@ -225,6 +228,7 @@
 
 此操作将删除所有文档的以下属性：
 • 文档优先级 (custom-priority)
+• 文档生命周期与冷却元数据 (custom-roam-state / custom-priority-meta)
 • 漫游次数记录 (custom-roaming-count)
 • 漫游时间记录 (custom-roaming-last)
 • 访问次数记录 (custom-visit-count)
@@ -287,6 +291,9 @@
     autoResetOnStartup = storeConfig?.autoResetOnStartup ?? false
     autoReloadWhenEmpty = storeConfig?.autoReloadWhenEmpty ?? false
     absolutePriorityProb = typeof storeConfig?.absolutePriorityProb === 'number' ? storeConfig.absolutePriorityProb : 0;
+    roamTemperature = typeof storeConfig?.roamTemperature === 'number' ? storeConfig.roamTemperature : 0.55;
+    enableAutoLifecycleEvolution = storeConfig?.enableAutoLifecycleEvolution !== false;
+    excludeDoneDocs = storeConfig?.excludeDoneDocs !== false;
     enableDebugLog = storeConfig?.enableDebugLog ?? false;
     recommendRecentCount = storeConfig?.recentAnchorCount ?? 3
     recommendTopCount = storeConfig?.topAnchorCount ?? 2
@@ -332,6 +339,50 @@
                 />
               </div>
               <p class="help-text">设置为0则禁用，设置为0.2表示20%的概率直接漫游优先级最高的未访问文档。范围0~1。</p>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <div class="label-input-row">
+                <h4 class="setting-title">Softmax 随机探索度（温度 τ）</h4>
+                <input
+                  class="b3-text-field right-align-input"
+                  type="number"
+                  min="0.05"
+                  max="2"
+                  step="0.05"
+                  bind:value={roamTemperature}
+                  disabled={$isLocked}
+                  readonly={$isLocked}
+                />
+              </div>
+              <p class="help-text">越小越偏向综合分最高的文档（≤0.05 等效严格排序），越大越发散探索。推荐 0.25~1.05。</p>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <h4 class="setting-title">渐进阅读冷却与饱和策略</h4>
+              <label>
+                <input
+                  type="checkbox"
+                  bind:checked={enableAutoLifecycleEvolution}
+                  disabled={$isLocked}
+                />
+                加工期（前3轮深读/编辑）保持优先级并短期冷却；第4轮起或大幅摘空后温和衰减并给出毕业轻提示
+              </label>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <h4 class="setting-title">排除已归档文档</h4>
+              <label>
+                <input
+                  type="checkbox"
+                  bind:checked={excludeDoneDocs}
+                  disabled={$isLocked}
+                />
+                勾选后，已标记归档（done）的文档不再参与高频漫游与推荐
+              </label>
             </div>
           </div>
           <div class="form-row">

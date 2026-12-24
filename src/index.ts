@@ -44,6 +44,15 @@ import { isDev, storeName } from "./Constants"
 import { initTopbar, registerCommand } from "./topbar"
 import KernelApi from "./api/kernel-api"
 import IncrementalReviewer from "./service/IncrementalReviewer"
+import { SiyuanAIAdapter } from "./ai/SiyuanAIAdapter"
+import { DocVectorStore } from "./storage/DocVectorStore"
+import { SiyuanDocRepository } from "./storage/SiyuanDocRepository"
+import { BanditStore } from "./storage/BanditStore"
+import { UndoSnapshotStore } from "./storage/UndoSnapshotStore"
+import { RoamingEngine } from "./service/RoamingEngine"
+import { PriorityEvolutionService } from "./service/PriorityEvolutionService"
+import { ROAM_PRESETS } from "./domain/reranker"
+import type { RoamPresetId } from "./domain/types"
 import { initFloatingButton } from "./floatingButton"
 import PluginSidebar from "./libs/PluginSidebar.svelte"
 import RandomDocConfig, { FilterMode, ReviewMode } from "./models/RandomDocConfig"
@@ -64,6 +73,20 @@ export default class RandomDocPlugin extends Plugin {
   public isMobile: boolean
   /** 1.3 内核API封装，用于与思源内核交互 */
   public kernelApi: KernelApi
+  /** 1.3.1 高性能思源数据仓库 */
+  public docRepository: SiyuanDocRepository
+  /** 1.3.2 思源原生 AI / Embedding 只读适配器 */
+  public aiAdapter: SiyuanAIAdapter
+  /** 1.3.3 跨端文档增量向量缓存 */
+  public docVectorStore: DocVectorStore
+  /** 1.3.4 单用户 Contextual Bandit 在线偏好存储 */
+  public banditStore: BanditStore
+  /** 1.3.5 通用事务撤销快照存储 */
+  public undoSnapshotStore: UndoSnapshotStore
+  /** 1.3.6 Phase 1 统一推荐与漫游引擎 */
+  public roamingEngine: RoamingEngine
+  /** 1.3.7 Phase 2 优先级演化与事务编排服务 */
+  public priorityEvolutionService: PriorityEvolutionService
 
   /** 1.4 自定义标签页对象 */
   public customTabObject: () => IModel
@@ -152,8 +175,24 @@ export default class RandomDocPlugin extends Plugin {
     // 1.7.2 检测前端环境
     const frontEnd = getFrontend()
     this.isMobile = frontEnd === "mobile" || frontEnd === "browser-mobile"
-    // 1.7.3 初始化内核API
+    // 1.7.3 初始化内核API及统一 Phase 0 基础设施
     this.kernelApi = new KernelApi()
+    this.docRepository = new SiyuanDocRepository(this.kernelApi)
+    this.aiAdapter = new SiyuanAIAdapter({ kernelApi: this.kernelApi })
+    this.docVectorStore = new DocVectorStore()
+    this.banditStore = new BanditStore(this)
+    this.undoSnapshotStore = new UndoSnapshotStore(this)
+    this.roamingEngine = new RoamingEngine(this, {
+      docRepo: this.docRepository,
+      aiAdapter: this.aiAdapter,
+      vectorStore: this.docVectorStore,
+      banditStore: this.banditStore,
+    })
+    this.priorityEvolutionService = new PriorityEvolutionService({
+      docRepo: this.docRepository,
+      undoStore: this.undoSnapshotStore,
+      kernelApi: this.kernelApi,
+    })
   }
 
   /**
@@ -330,6 +369,18 @@ export default class RandomDocPlugin extends Plugin {
       0,
       1
     )
+    normalizedConfig.roamPreset =
+      typeof normalizedConfig.roamPreset === "string" && normalizedConfig.roamPreset in ROAM_PRESETS
+        ? (normalizedConfig.roamPreset as RoamPresetId)
+        : defaultConfig.roamPreset
+    normalizedConfig.roamTemperature = this.clampNumber(
+      normalizedConfig.roamTemperature,
+      defaultConfig.roamTemperature,
+      0.05,
+      2.0
+    )
+    normalizedConfig.enableAutoLifecycleEvolution = normalizedConfig.enableAutoLifecycleEvolution !== false
+    normalizedConfig.excludeDoneDocs = normalizedConfig.excludeDoneDocs !== false
 
     return normalizedConfig
   }
