@@ -248,4 +248,54 @@ export interface UndoSnapshot {
   moveEntries?: MoveSnapshotRecord[]
 }
 
+export interface ReadingProfile {
+  goalText: string
+  lowPriorityText: string
+  updatedAt: string
+  autoDrafted?: boolean
+}
+
+export interface AIPrivacyConfig {
+  excludedNotebookIds: string[]
+  excludedTags: string[]
+}
+
+export interface TopicCluster {
+  id: string
+  name: string
+  description: string
+  memberDocIds: string[]
+  representativeDocIds: string[]
+  representativeTitles: string[]
+  avgPriority: number
+  targetPriority: number
+  centroid: Float32Array
+}
+
+export interface RubricEvaluation {
+  docId: string
+  goalAlignment: number
+  infoDensity: number
+  urgency: number
+  suggestedPriority: number
+  summary: string
+  suggestedState: DocLifecycleState
+  reason: string
+}
+
+export interface SteeringRule {
+  query: string
+  action: "set" | "delta" | "archive"
+  value?: number
+  maxCharCount?: number
+  minCharCount?: number
+  reason: string
+}
+
+export interface SteeringIntentPlan {
+  summary: string
+  rules: SteeringRule[]
+}
+
+
 

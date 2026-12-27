@@ -30,6 +30,12 @@ export interface KernelApiLike {
   getDocMarkdown?(docId: string): Promise<string>
   getBlockAttrs?(blockId: string): Promise<SiyuanData>
   setBlockAttrs?(blockId: string, attrs: Record<string, string>): Promise<SiyuanData>
+  moveDocsByID?(fromIDs: string[], toID: string): Promise<SiyuanData>
+  createDocWithMd?(notebook: string, path: string, markdown: string): Promise<SiyuanData>
+  renameDoc?(notebook: string, path: string, title: string): Promise<SiyuanData>
+  getChildBlocks?(id: string): Promise<SiyuanData>
+  appendBlock?(parentID: string, data: string, dataType?: "markdown" | "dom"): Promise<SiyuanData>
+  moveBlock?(id: string, previousID: string, parentID: string): Promise<SiyuanData>
   fullTextSearchBlock?(params: {
     query: string
     method?: number
@@ -573,6 +579,95 @@ export class SiyuanDocRepository {
       }
     }
     return results
+  }
+
+  /**
+   * Count external document-level incoming references pointing directly to any of the given doc IDs.
+   */
+  public async getIncomingDocRefsCount(docIds: string[]): Promise<Map<string, number>> {
+    const counts = new Map<string, number>()
+    if (!docIds || docIds.length === 0) return counts
+
+    const inClause = docIds.map((id) => `'${escapeSqlLiteral(id)}'`).join(",")
+    const sql = `
+      SELECT def_block_id AS targetId, COUNT(*) AS cnt
+      FROM refs
+      WHERE def_block_id IN (${inClause})
+        AND root_id <> def_block_root_id
+      GROUP BY def_block_id
+    `
+    const res = await this.kernelApi.sql(sql)
+    if (!res || res.code !== 0 || !Array.isArray(res.data)) {
+      return counts
+    }
+    for (const row of res.data as any[]) {
+      if (row?.targetId) {
+        counts.set(row.targetId, Number(row.cnt) || 0)
+      }
+    }
+    return counts
+  }
+
+  /**
+   * Find direct child document IDs under a given document.
+   */
+  public async getDirectChildDocIds(docId: string, box: string, path: string): Promise<string[]> {
+    const prefix = (path || "").replace(/\.sy$/i, "") + "/"
+    if (!box || prefix.length <= 1) return []
+    const sql = `
+      SELECT id, path
+      FROM blocks
+      WHERE type = 'd'
+        AND box = '${escapeSqlLiteral(box)}'
+        AND path LIKE '${escapeSqlLiteral(prefix)}%'
+        AND id <> '${escapeSqlLiteral(docId)}'
+      LIMIT 500
+    `
+    const res = await this.kernelApi.sql(sql)
+    if (!res || res.code !== 0 || !Array.isArray(res.data)) return []
+
+    const direct: string[] = []
+    for (const row of res.data as any[]) {
+      const rest = String(row.path || "").slice(prefix.length).replace(/\.sy$/i, "")
+      if (rest && !rest.includes("/")) {
+        direct.push(row.id)
+      }
+    }
+    return direct
+  }
+
+  /**
+   * Find or create a safe archive folder document inside a notebook (for soft-archiving merged source docs).
+   */
+  public async ensureArchiveParentDoc(
+    notebookId: string,
+    archiveTitle = "_已合并文档归档"
+  ): Promise<string> {
+    const sql = `
+      SELECT id
+      FROM blocks
+      WHERE type = 'd'
+        AND box = '${escapeSqlLiteral(notebookId)}'
+        AND hpath = '/${escapeSqlLiteral(archiveTitle)}'
+      LIMIT 1
+    `
+    const res = await this.kernelApi.sql(sql)
+    if (res && res.code === 0 && Array.isArray(res.data) && res.data.length > 0 && (res.data[0] as any)?.id) {
+      return (res.data[0] as any).id
+    }
+
+    if (typeof this.kernelApi.createDocWithMd !== "function") {
+      throw new Error("当前内核 API 不支持创建归档目录文档")
+    }
+    const created = await this.kernelApi.createDocWithMd(
+      notebookId,
+      `/${archiveTitle}`,
+      `> 本目录由「漫游式渐进阅读」自动创建，用于安全存放合并后的原始文档副本（已自动移出高频漫游池）。`
+    )
+    if (!created || created.code !== 0 || typeof created.data !== "string" || !created.data) {
+      throw new Error(created?.msg || "创建软归档目录失败")
+    }
+    return created.data
   }
 
   private extractBlocksFromSearchResponse(data: any): any[] {

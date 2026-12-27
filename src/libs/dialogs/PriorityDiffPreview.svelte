@@ -6,9 +6,11 @@
   import { onMount } from "svelte"
   import { showMessage } from "siyuan"
   import type PriorityEvolutionService from "../../service/PriorityEvolutionService"
+  import type TaxonomyFilingService from "../../service/TaxonomyFilingService"
   import type { PriorityChangeEntry, UndoSnapshot, UndoSnapshotSource } from "../../domain/types"
 
   export let evolutionService: PriorityEvolutionService
+  export let taxonomyFilingService: TaxonomyFilingService | undefined = undefined
   export let initialTab: "preview" | "history" = "preview"
   export let title: string = "变更预览与撤销历史"
   export let source: UndoSnapshotSource = "prior_init"
@@ -78,12 +80,17 @@
     }
   }
 
-  const handleUndo = async (snapshotId: string) => {
+  const handleUndo = async (snapshot: UndoSnapshot) => {
     if (busy) return
     busy = true
     try {
-      const res = await evolutionService.undoSnapshot(snapshotId)
-      showMessage(`已撤销「${res.snapshot.description}」，恢复 ${res.restoredCount} 篇文档`, 3000, "info")
+      if (snapshot.moveEntries && snapshot.moveEntries.length > 0 && taxonomyFilingService) {
+        const res = await taxonomyFilingService.undoFilingSnapshot(snapshot.id)
+        showMessage(`已撤销「${res.snapshot.description}」，将 ${res.restoredCount} 篇文档移回原位`, 3500, "info")
+      } else {
+        const res = await evolutionService.undoSnapshot(snapshot.id)
+        showMessage(`已撤销「${res.snapshot.description}」，恢复 ${res.restoredCount} 篇文档`, 3000, "info")
+      }
       await loadSnapshots()
       await onChanged?.()
     } catch (error: any) {
@@ -183,9 +190,15 @@
                 <span class="time-text">{formatTime(snap.createdAt)}</span>
               </div>
               <div class="history-desc">{snap.description}</div>
-              <div class="history-meta">涉及 {snap.priorityEntries?.length || 0} 篇文档</div>
+              <div class="history-meta">
+                {#if snap.moveEntries && snap.moveEntries.length > 0}
+                  涉及移动 {snap.moveEntries.length} 篇文档
+                {:else}
+                  涉及 {snap.priorityEntries?.length || 0} 篇文档
+                {/if}
+              </div>
             </div>
-            <button class="b3-button b3-button--outline" on:click={() => handleUndo(snap.id)} disabled={busy}>
+            <button class="b3-button b3-button--outline" on:click={() => handleUndo(snap)} disabled={busy}>
               ↩️ 一键撤销
             </button>
           </div>

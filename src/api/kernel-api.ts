@@ -460,6 +460,73 @@ class KernelApi extends BaseApi {
       payload: typeof params.payload === "string" ? params.payload : JSON.stringify(params.payload ?? {}),
     })
   }
+
+  /**
+   * 按文档 ID 移动文档（原生保留全部块 ID 与双向链接不断裂）
+   */
+  public async moveDocsByID(fromIDs: string[], toID: string): Promise<SiyuanData> {
+    return await this.siyuanRequest("/api/filetree/moveDocsByID", {
+      fromIDs,
+      toID,
+    })
+  }
+
+  /**
+   * 在指定笔记本与人类可读路径下创建 Markdown 文档
+   */
+  public async createDocWithMd(notebook: string, path: string, markdown: string): Promise<SiyuanData> {
+    return await this.siyuanRequest("/api/filetree/createDocWithMd", {
+      notebook,
+      path,
+      markdown,
+    })
+  }
+
+  /**
+   * 重命名文档标题
+   */
+  public async renameDoc(notebook: string, path: string, title: string): Promise<SiyuanData> {
+    return await this.siyuanRequest("/api/filetree/renameDoc", {
+      notebook,
+      path,
+      title,
+    })
+  }
+
+  /**
+   * 获取指定文档/父块的直接顶层子块列表
+   */
+  public async getChildBlocks(id: string): Promise<SiyuanData> {
+    return await this.siyuanRequest("/api/block/getChildBlocks", {
+      id,
+    })
+  }
+
+  /**
+   * 向指定父文档/块末尾追加新块
+   */
+  public async appendBlock(
+    parentID: string,
+    data: string,
+    dataType: "markdown" | "dom" = "markdown"
+  ): Promise<SiyuanData> {
+    return await this.siyuanRequest("/api/block/appendBlock", {
+      parentID,
+      dataType,
+      data,
+    })
+  }
+
+  /**
+   * 原生块移动（保留原始 Block ID，外部块引用 100% 零断裂）
+   */
+  public async moveBlock(id: string, previousID: string, parentID: string): Promise<SiyuanData> {
+    return await this.siyuanRequest("/api/block/moveBlock", {
+      id,
+      previousID,
+      parentID,
+    })
+  }
 }
 
 export default KernelApi

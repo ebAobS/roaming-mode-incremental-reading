@@ -35,6 +35,9 @@
   import PriorityBarChart from "./PriorityBarChart.svelte"
   import PairwiseTriageModal from "./dialogs/PairwiseTriageModal.svelte"
   import PriorityDiffPreview from "./dialogs/PriorityDiffPreview.svelte"
+  import AIPriorityStudio from "./dialogs/AIPriorityStudio.svelte"
+  import TaxonomyFilingModal from "./dialogs/TaxonomyFilingModal.svelte"
+  import DocMergeModal from "./dialogs/DocMergeModal.svelte"
   import type { PriorityChangeEntry, UndoSnapshotSource } from "../domain/types"
 
   export let pluginInstance: RandomDocPlugin
@@ -383,6 +386,92 @@
     }
   }
 
+  const openTaxonomyFilingModal = async () => {
+    const reviewer = await ensureReviewer()
+    const filterCondition = await reviewer.buildFilterCondition(storeConfig)
+    const dialog = new Dialog({
+      title: "📂 迭代式目录树智能归类工作台",
+      content: `<div id="roam-taxonomy-filing-host"></div>`,
+      width: pluginInstance.isMobile ? "96vw" : "860px",
+      destroyCallback: () => {
+        comp?.$destroy()
+      },
+    })
+    const host = dialog.element.querySelector("#roam-taxonomy-filing-host") as HTMLElement
+    const comp = new TaxonomyFilingModal({
+      target: host,
+      props: {
+        pluginInstance,
+        filterCondition,
+        dialog,
+        onCommitted: async () => {
+          await refreshFilteredDocCount()
+          await refreshPriorityBarPoints()
+          void refreshRecommendations()
+        },
+      },
+    })
+  }
+
+  const openDocMergeModal = async () => {
+    const reviewer = await ensureReviewer()
+    const filterCondition = await reviewer.buildFilterCondition(storeConfig)
+    const dialog = new Dialog({
+      title: "🧩 小文档与相似文档安全合并工作台",
+      content: `<div id="roam-doc-merge-host"></div>`,
+      width: pluginInstance.isMobile ? "96vw" : "900px",
+      destroyCallback: () => {
+        comp?.$destroy()
+      },
+    })
+    const host = dialog.element.querySelector("#roam-doc-merge-host") as HTMLElement
+    const comp = new DocMergeModal({
+      target: host,
+      props: {
+        pluginInstance,
+        filterCondition,
+        dialog,
+        onMerged: async () => {
+          await refreshFilteredDocCount()
+          await refreshPriorityBarPoints()
+          void refreshRecommendations()
+        },
+      },
+    })
+  }
+
+  const openAIStudioModal = async () => {
+    const reviewer = await ensureReviewer()
+    const filterCondition = await reviewer.buildFilterCondition(storeConfig)
+    const dialog = new Dialog({
+      title: "🤖 AI 优先级编排工作室",
+      content: `<div id="roam-ai-studio-host"></div>`,
+      width: pluginInstance.isMobile ? "95vw" : "800px",
+      destroyCallback: () => {
+        comp?.$destroy()
+      },
+    })
+    const host = dialog.element.querySelector("#roam-ai-studio-host") as HTMLElement
+    const comp = new AIPriorityStudio({
+      target: host,
+      props: {
+        pluginInstance,
+        filterCondition,
+        notebooks,
+        dialog,
+        onOpenPreview: (previewParams) => {
+          openDiffPreviewDialog({
+            initialTab: "preview",
+            title: previewParams.title,
+            source: previewParams.source,
+            description: previewParams.description,
+            entries: previewParams.entries,
+          })
+        },
+      },
+    })
+  }
+
   const openPairwiseTriageModal = async () => {
     const reviewer = await ensureReviewer()
     const filterCondition = await reviewer.buildFilterCondition(storeConfig)
@@ -432,6 +521,7 @@
       target: host,
       props: {
         evolutionService: pluginInstance.priorityEvolutionService,
+        taxonomyFilingService: pluginInstance.taxonomyFilingService,
         initialTab: params.initialTab,
         title: params.title,
         source: params.source ?? "prior_init",
@@ -1955,10 +2045,15 @@ const sortHistory = (items: FilterHistoryItem[]) =>
       <div class="action-section">
         <div class="workbench-tools-row">
           <button class="tool-chip-btn" on:click={openPairwiseTriageModal} title="A/B 相对对比，快速拉开全库优先级梯度">⚡ 闪电理货</button>
+          <button class="tool-chip-btn" on:click={openAIStudioModal} title="阅读北极星 / Embedding主题聚类 / LLM锦标赛 / 自然语言批量调权">🤖 AI 工作室</button>
           <button class="tool-chip-btn" on:click={triggerStructuralPriorInit} disabled={priorInitLoading} title="按目录、标签与双链为默认 5.0 文档生成先验初始分（先预览再确认）">
-            {priorInitLoading ? "计算中..." : "🕸️ 先验初始化"}
+            {priorInitLoading ? "计算中..." : "🕸️ 先验"}
           </button>
-          <button class="tool-chip-btn" on:click={openUndoHistoryDialog} title="查看最近批量优先级操作并支持一键撤销">↩️ 撤销历史</button>
+          <button class="tool-chip-btn" on:click={openUndoHistoryDialog} title="查看最近批量操作（优先级与目录移动）并支持一键撤销">↩️ 撤销</button>
+        </div>
+        <div class="governance-tools-row">
+          <button class="tool-chip-btn" on:click={openTaxonomyFilingModal} title="迭代式人机协同目录树归类：AI试分 -> 三态审核 -> 自动学习规则 -> 逐轮越分越准">📂 目录树归类</button>
+          <button class="tool-chip-btn" on:click={openDocMergeModal} title="发现相似文档与碎片小文档：用户审定先后与标题，原生块移动零断链合并">🧩 相似/小文档合并</button>
         </div>
         <div class="preset-bar" title="切换当前漫游与推荐心态">
           {#each ROAM_PRESET_LIST as preset}
@@ -3436,7 +3531,14 @@ const sortHistory = (items: FilterHistoryItem[]) =>
 
   .workbench-tools-row {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 5px;
+    margin-bottom: 6px;
+  }
+
+  .governance-tools-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 6px;
     margin-bottom: 8px;
   }

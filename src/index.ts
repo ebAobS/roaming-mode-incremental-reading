@@ -45,12 +45,21 @@ import { initTopbar, registerCommand } from "./topbar"
 import KernelApi from "./api/kernel-api"
 import IncrementalReviewer from "./service/IncrementalReviewer"
 import { SiyuanAIAdapter } from "./ai/SiyuanAIAdapter"
+import { EmbeddingSyncService } from "./ai/EmbeddingSyncService"
+import { ReadingProfileService } from "./ai/ReadingProfileService"
+import { EmbeddingClusterService } from "./ai/EmbeddingClusterService"
+import { LlmPriorityService } from "./ai/LlmPriorityService"
+import { LlmFilingService } from "./ai/LlmFilingService"
+import { LlmMergeService } from "./ai/LlmMergeService"
 import { DocVectorStore } from "./storage/DocVectorStore"
 import { SiyuanDocRepository } from "./storage/SiyuanDocRepository"
 import { BanditStore } from "./storage/BanditStore"
 import { UndoSnapshotStore } from "./storage/UndoSnapshotStore"
+import { GovernanceStore } from "./storage/GovernanceStore"
 import { RoamingEngine } from "./service/RoamingEngine"
 import { PriorityEvolutionService } from "./service/PriorityEvolutionService"
+import { TaxonomyFilingService } from "./service/TaxonomyFilingService"
+import { DocumentMergeService } from "./service/DocumentMergeService"
 import { ROAM_PRESETS } from "./domain/reranker"
 import type { RoamPresetId } from "./domain/types"
 import { initFloatingButton } from "./floatingButton"
@@ -87,6 +96,20 @@ export default class RandomDocPlugin extends Plugin {
   public roamingEngine: RoamingEngine
   /** 1.3.7 Phase 2 优先级演化与事务编排服务 */
   public priorityEvolutionService: PriorityEvolutionService
+  /** 1.3.8 Phase 3 向量增量同步服务 */
+  public embeddingSyncService: EmbeddingSyncService
+  /** 1.3.9 Phase 3 阅读北极星与隐私配置服务 */
+  public readingProfileService: ReadingProfileService
+  /** 1.3.10 Phase 3 Embedding 主题聚类与锚点传播服务 */
+  public embeddingClusterService: EmbeddingClusterService
+  /** 1.3.11 Phase 3 LLM 锦标赛、Rubric 初筛与自然语言调权服务 */
+  public llmPriorityService: LlmPriorityService
+  /** 1.3.12 Phase 4 治理经验与安全备份存储 */
+  public governanceStore: GovernanceStore
+  /** 1.3.13 Phase 4A 迭代式目录树归类服务 */
+  public taxonomyFilingService: TaxonomyFilingService
+  /** 1.3.14 Phase 4B 小文档与相似文档安全无损合并服务 */
+  public documentMergeService: DocumentMergeService
 
   /** 1.4 自定义标签页对象 */
   public customTabObject: () => IModel
@@ -192,6 +215,45 @@ export default class RandomDocPlugin extends Plugin {
       docRepo: this.docRepository,
       undoStore: this.undoSnapshotStore,
       kernelApi: this.kernelApi,
+    })
+    this.embeddingSyncService = new EmbeddingSyncService({
+      aiAdapter: this.aiAdapter,
+      vectorStore: this.docVectorStore,
+      getDocMarkdown: (docId) => this.kernelApi.getDocMarkdown(docId),
+    })
+    this.readingProfileService = new ReadingProfileService({
+      storage: this,
+      aiAdapter: this.aiAdapter,
+    })
+    this.embeddingClusterService = new EmbeddingClusterService({
+      aiAdapter: this.aiAdapter,
+      embeddingSync: this.embeddingSyncService,
+    })
+    this.llmPriorityService = new LlmPriorityService({
+      aiAdapter: this.aiAdapter,
+      docRepo: this.docRepository,
+      vectorStore: this.docVectorStore,
+      embeddingSync: this.embeddingSyncService,
+      getDocMarkdown: (docId) => this.kernelApi.getDocMarkdown(docId),
+    })
+    this.governanceStore = new GovernanceStore(this)
+    this.taxonomyFilingService = new TaxonomyFilingService({
+      kernelApi: this.kernelApi,
+      docRepo: this.docRepository,
+      aiAdapter: this.aiAdapter,
+      vectorStore: this.docVectorStore,
+      embeddingSync: this.embeddingSyncService,
+      llmFiling: new LlmFilingService(this.aiAdapter),
+      governanceStore: this.governanceStore,
+      undoStore: this.undoSnapshotStore,
+    })
+    this.documentMergeService = new DocumentMergeService({
+      kernelApi: this.kernelApi,
+      docRepo: this.docRepository,
+      aiAdapter: this.aiAdapter,
+      embeddingSync: this.embeddingSyncService,
+      llmMerge: new LlmMergeService(this.aiAdapter),
+      governanceStore: this.governanceStore,
     })
   }
 
