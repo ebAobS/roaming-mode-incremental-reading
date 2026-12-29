@@ -86,4 +86,40 @@ export async function registerCommand(pluginInstance: RandomDocPlugin) {
       }
     },
   })
+
+  pluginInstance.addCommand({
+    langKey: "openVibeLearning",
+    langText: "打开 Vibe Learning 工作台",
+    hotkey: "⌥⌘L",
+    callback: () => {
+      pluginInstance.openVibeLearningTab()
+    },
+  })
+
+  pluginInstance.addCommand({
+    langKey: "quickSummarize",
+    langText: "极速总结选中文本",
+    hotkey: "⌥⌘S",
+    callback: () => {
+      const selected = window.getSelection?.()?.toString?.()?.trim() || ""
+      if (selected.length >= 4) {
+        pluginInstance.openSummarizePopover({ sourceText: selected, isFullDoc: false })
+      } else {
+        showMessage("请先在编辑器中选中一段文字，或在侧边栏点击「✨ 总结本文」", 3000, "info")
+      }
+    },
+  })
+
+  pluginInstance.addCommand({
+    langKey: "openFlashcardStudio",
+    langText: "打开 AI 审核制卡工作台",
+    hotkey: "⌥⌘F",
+    callback: () => {
+      const selected = window.getSelection?.()?.toString?.()?.trim() || ""
+      pluginInstance.openFlashcardStudio({
+        scopeLabel: selected.length >= 4 ? "编辑器选中片段" : "当前内容",
+        sourceText: selected.length >= 4 ? selected : "",
+      })
+    },
+  })
 }

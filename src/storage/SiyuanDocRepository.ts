@@ -35,7 +35,25 @@ export interface KernelApiLike {
   renameDoc?(notebook: string, path: string, title: string): Promise<SiyuanData>
   getChildBlocks?(id: string): Promise<SiyuanData>
   appendBlock?(parentID: string, data: string, dataType?: "markdown" | "dom"): Promise<SiyuanData>
+  prependBlock?(parentID: string, data: string, dataType?: "markdown" | "dom"): Promise<SiyuanData>
+  insertBlock?(params: {
+    data: string
+    dataType?: "markdown" | "dom"
+    previousID?: string
+    nextID?: string
+    parentID?: string
+  }): Promise<SiyuanData>
   moveBlock?(id: string, previousID: string, parentID: string): Promise<SiyuanData>
+  uploadAsset?(params: {
+    fileName: string
+    content: string | Blob
+    mimeType?: string
+    assetsDirPath?: string
+  }): Promise<SiyuanData>
+  getRiffDecks?(): Promise<SiyuanData>
+  createRiffDeck?(name: string): Promise<SiyuanData>
+  addRiffCards?(deckID: string, blockIDs: string[]): Promise<SiyuanData>
+  removeRiffCards?(deckID: string, blockIDs: string[]): Promise<SiyuanData>
   fullTextSearchBlock?(params: {
     query: string
     method?: number

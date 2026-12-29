@@ -205,6 +205,7 @@ export type UndoSnapshotSource =
   | "ai_steer"
   | "taxonomy_filing"
   | "doc_merge"
+  | "vibe_topic_feedback"
 
 export interface PriorityChangeEntry {
   docId: string
@@ -296,6 +297,58 @@ export interface SteeringIntentPlan {
   summary: string
   rules: SteeringRule[]
 }
+
+export type MasteryDepthLevel = "L1_intuition" | "L2_principles" | "L3_practice" | "L4_mastery"
+export type LearningModeId = "thematic_goal" | "doc_deep_dive" | "curiosity_qa"
+export type VisualPreferenceMode = "auto" | "svg_first" | "structured_safe"
+
+export interface DomainSkillEntry {
+  id: string
+  domain: string
+  targetDepth: MasteryDepthLevel
+  goalStatement: string
+  excludeScope: string[]
+  knownConcepts: string[]
+  weakOrMisconceptions: string[]
+  openQuestions: string[]
+  updatedAt: string
+}
+
+export interface LearnerSkillProfile {
+  schemaVersion: 2
+  defaultMode: LearningModeId
+  pedagogyPreferences: string
+  visualPreference: VisualPreferenceMode
+  wantToLearn: string[]
+  dontWantToLearn: string[]
+  domains: DomainSkillEntry[]
+  mirrorDocId?: string
+  updatedAt: string
+}
+
+export interface SkillEvolutionProposal {
+  id: string
+  domain: string
+  targetDepth?: MasteryDepthLevel
+  goalStatement?: string
+  addKnownConcepts: string[]
+  resolveWeakConcepts: string[]
+  addWeakOrMisconceptions: string[]
+  addExcludeScope: string[]
+  addWantToLearn: string[]
+  addDontWantToLearn: string[]
+  reason: string
+  createdAt: string
+}
+
+export interface RiffDeckInfo {
+  id: string
+  name: string
+  size: number
+  created?: string
+  updated?: string
+}
+
 
 
 

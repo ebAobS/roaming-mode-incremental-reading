@@ -33,6 +33,10 @@ export interface ChatCompletionOptions {
   signal?: AbortSignal
 }
 
+export interface StreamChatCompletionOptions extends ChatCompletionOptions {
+  onDelta?: (delta: string, accumulated: string) => void
+}
+
 export interface EmbedTextsOptions {
   batchSize?: number
   signal?: AbortSignal
@@ -427,6 +431,123 @@ export class SiyuanAIAdapter {
       throw new Error("思源 AI 对话接口未返回有效文本内容")
     }
     return content
+  }
+
+  /**
+   * Streaming Chat Completions over standard OpenAI SSE (`stream: true`).
+   * Automatically falls back to non-streaming `chatCompletion` (via forwardProxy) if direct fetch hits CORS/network limits.
+   */
+  public async streamChatCompletion(
+    messages: ChatMessage[],
+    options: StreamChatCompletionOptions = {}
+  ): Promise<string> {
+    const status = this.getStatus()
+    if (!status.hasChatConfig) {
+      throw new Error("未检测到思源内置 AI 对话配置，请先前往「思源设置 → AI」配置模型")
+    }
+
+    const cfg = this.getConfigSnapshot()
+    const endpoint = buildEndpointUrl(cfg.apiBaseURL, "/chat/completions")
+    const payload: Record<string, any> = {
+      model: cfg.apiModel,
+      messages,
+      temperature: options.temperature ?? 0.25,
+      stream: true,
+    }
+    if (options.maxTokens && options.maxTokens > 0) {
+      payload.max_tokens = options.maxTokens
+    } else if (cfg.apiMaxTokens > 0) {
+      payload.max_tokens = cfg.apiMaxTokens
+    }
+    if (options.responseFormatJson) {
+      payload.response_format = { type: "json_object" }
+    }
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    }
+    if (cfg.apiKey) {
+      headers["Authorization"] = `Bearer ${cfg.apiKey}`
+    }
+
+    const controller = new AbortController()
+    const timeoutMs = Math.max(cfg.apiTimeout, 60000)
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    const onExternalAbort = () => controller.abort()
+    options.signal?.addEventListener("abort", onExternalAbort, { once: true })
+
+    try {
+      const response = await this.fetchImpl(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      })
+
+      if (!response.ok) {
+        const errText = await response.text().catch(() => "")
+        throw new Error(`HTTP ${response.status}: ${errText.slice(0, 200)}`)
+      }
+
+      const contentType = response.headers?.get?.("content-type") || ""
+      // Some OpenAI-compatible gateways ignore stream:true and return a normal JSON body
+      if (contentType.includes("application/json") || !response.body || typeof response.body.getReader !== "function") {
+        const text = await response.text()
+        const json = JSON.parse(text)
+        const content = json?.choices?.[0]?.message?.content
+        if (typeof content !== "string") {
+          throw new Error("思源 AI 流式接口未返回有效内容")
+        }
+        options.onDelta?.(content, content)
+        return content
+      }
+
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ""
+      let accumulated = ""
+
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+
+        let nlIdx: number
+        while ((nlIdx = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, nlIdx).trim()
+          buffer = buffer.slice(nlIdx + 1)
+          if (!line || !line.startsWith("data:")) continue
+          const dataStr = line.slice(5).trim()
+          if (dataStr === "[DONE]") continue
+          try {
+            const parsed = JSON.parse(dataStr)
+            const delta = parsed?.choices?.[0]?.delta?.content
+            if (typeof delta === "string" && delta.length > 0) {
+              accumulated += delta
+              options.onDelta?.(delta, accumulated)
+            }
+          } catch {
+            // Ignore malformed keepalive chunk
+          }
+        }
+      }
+
+      if (!accumulated) {
+        throw new Error("流式响应为空")
+      }
+      return accumulated
+    } catch (directError: any) {
+      if (options.signal?.aborted || /^HTTP \d+/.test(directError?.message || "")) {
+        throw directError
+      }
+      // Graceful fallback to proxy-backed non-streaming completion
+      const full = await this.chatCompletion(messages, options)
+      options.onDelta?.(full, full)
+      return full
+    } finally {
+      clearTimeout(timer)
+      options.signal?.removeEventListener("abort", onExternalAbort)
+    }
   }
 
   private normalizeTimeoutMs(raw?: number): number {

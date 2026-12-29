@@ -187,4 +187,68 @@ describe("SiyuanAIAdapter 思源内置 AI 只读适配器测试", () => {
     expect(adapter.getStatus().hasEmbeddingConfig).toBe(false)
     await expect(adapter.embedTexts(["hello"])).rejects.toBeInstanceOf(EmbeddingNotConfiguredError)
   })
+
+  it("streamChatCompletion 正确解析 OpenAI SSE 增量流并在直连失败时平滑降级到 forwardProxy", async () => {
+    const encoder = new TextEncoder()
+    const sseChunks = [
+      'data: {"choices":[{"delta":{"content":"你好"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"，思源"}}]}\n\n',
+      "data: [DONE]\n\n",
+    ]
+    let idx = 0
+    const streamFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "text/event-stream" },
+      body: {
+        getReader: () => ({
+          read: async () =>
+            idx < sseChunks.length
+              ? { value: encoder.encode(sseChunks[idx++]), done: false }
+              : { value: undefined, done: true },
+        }),
+      },
+    })) as any
+
+    const adapter = new SiyuanAIAdapter({
+      configReader: () => ({
+        apiBaseURL: "https://api.example.com/v1",
+        apiKey: "sk-chat",
+        apiModel: "deepseek-chat",
+      }),
+      fetchImpl: streamFetch,
+    })
+
+    const deltas: string[] = []
+    const full = await adapter.streamChatCompletion([{ role: "user", content: "hi" }], {
+      onDelta: (d) => deltas.push(d),
+    })
+    expect(full).toBe("你好，思源")
+    expect(deltas).toEqual(["你好", "，思源"])
+
+    // Verify fallback to forwardProxy when direct streaming throws CORS error
+    const proxyAdapter = new SiyuanAIAdapter({
+      configReader: () => ({
+        apiBaseURL: "https://api.example.com/v1",
+        apiKey: "sk-chat",
+        apiModel: "deepseek-chat",
+      }),
+      fetchImpl: vi.fn(async () => {
+        throw new TypeError("Failed to fetch (CORS)")
+      }),
+      kernelApi: {
+        sql: vi.fn(),
+        forwardProxy: vi.fn(async () => ({
+          code: 0,
+          msg: "",
+          data: {
+            status: 200,
+            body: JSON.stringify({ choices: [{ message: { content: "代理兜底成功" } }] }),
+          },
+        })),
+      },
+    })
+    const fallbackRes = await proxyAdapter.streamChatCompletion([{ role: "user", content: "hi" }])
+    expect(fallbackRes).toBe("代理兜底成功")
+  })
 })

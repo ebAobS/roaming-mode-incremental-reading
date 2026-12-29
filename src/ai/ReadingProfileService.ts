@@ -1,11 +1,30 @@
 /**
- * Manages the user's "Reading Profile" (阅读北极星) and AI Privacy Config.
- * Supports one-click LLM auto-drafting of the reading profile from high/low-priority notes.
+ * Unified Profile & Evolving Learner Skill Service.
+ *
+ * Backward-compatible with Phase 3's ReadingProfileService (`loadBundle`, `saveProfile`,
+ * `savePrivacy`, `draftProfileFromLibrary`) while acting as the SINGLE source of truth
+ * for Phase 5-8's structured `LearnerSkillProfile` (Known/Unknown, Want/Don't-Want,
+ * Depth Contracts L1-L4, Learning Mode, and optional SiYuan Markdown mirror document).
  */
 
+import {
+  applySkillEvolutionDiff,
+  createDefaultLearnerSkill,
+  migrateReadingProfileToSkill,
+  renderSkillProfileAsMarkdown,
+  splitBoundaryText,
+  syncSkillToReadingProfile,
+} from "../domain/learnerSkill"
 import { getDefaultPrivacyConfig, filterDocsByPrivacy } from "../domain/privacyFilter"
-import type { AIPrivacyConfig, DocExtendedRow, ReadingProfile } from "../domain/types"
+import type {
+  AIPrivacyConfig,
+  DocExtendedRow,
+  LearnerSkillProfile,
+  ReadingProfile,
+  SkillEvolutionProposal,
+} from "../domain/types"
 import type { PluginStorageLike } from "../storage/BanditStore"
+import type { KernelApiLike } from "../storage/SiyuanDocRepository"
 import type SiyuanAIAdapter from "./SiyuanAIAdapter"
 import { parseLlmJson } from "./llmJsonUtil"
 
@@ -14,14 +33,80 @@ export const READING_PROFILE_STORAGE_KEY = "reading-profile-and-privacy.json"
 interface StoredProfileBundle {
   profile: ReadingProfile
   privacy: AIPrivacyConfig
+  skill: LearnerSkillProfile
 }
 
-const createDefaultProfile = (): ReadingProfile => ({
-  goalText: "",
-  lowPriorityText: "",
-  updatedAt: "",
-  autoDrafted: false,
+const cloneSkill = (skill: LearnerSkillProfile): LearnerSkillProfile => ({
+  ...skill,
+  wantToLearn: [...skill.wantToLearn],
+  dontWantToLearn: [...skill.dontWantToLearn],
+  domains: skill.domains.map((d) => ({
+    ...d,
+    excludeScope: [...d.excludeScope],
+    knownConcepts: [...d.knownConcepts],
+    weakOrMisconceptions: [...d.weakOrMisconceptions],
+    openQuestions: [...(d.openQuestions || [])],
+  })),
 })
+
+const normalizeSkill = (raw: any, fallbackProfile: ReadingProfile): LearnerSkillProfile => {
+  if (!raw || typeof raw !== "object") {
+    return migrateReadingProfileToSkill(fallbackProfile)
+  }
+  const def = createDefaultLearnerSkill()
+  const domains = Array.isArray(raw.domains)
+    ? raw.domains
+        .filter((d: any) => d && typeof d === "object" && typeof d.domain === "string" && d.domain.trim())
+        .map((d: any) => ({
+          id: typeof d.id === "string" && d.id ? d.id : `dom-${Math.random().toString(36).slice(2, 8)}`,
+          domain: d.domain.trim(),
+          targetDepth:
+            d.targetDepth === "L1_intuition" ||
+            d.targetDepth === "L2_principles" ||
+            d.targetDepth === "L3_practice" ||
+            d.targetDepth === "L4_mastery"
+              ? d.targetDepth
+              : "L2_principles",
+          goalStatement: typeof d.goalStatement === "string" ? d.goalStatement.trim() : "",
+          excludeScope: Array.isArray(d.excludeScope) ? d.excludeScope.map(String).filter(Boolean) : [],
+          knownConcepts: Array.isArray(d.knownConcepts) ? d.knownConcepts.map(String).filter(Boolean) : [],
+          weakOrMisconceptions: Array.isArray(d.weakOrMisconceptions)
+            ? d.weakOrMisconceptions.map(String).filter(Boolean)
+            : [],
+          openQuestions: Array.isArray(d.openQuestions) ? d.openQuestions.map(String).filter(Boolean) : [],
+          updatedAt: typeof d.updatedAt === "string" ? d.updatedAt : "",
+        }))
+    : []
+
+  return {
+    schemaVersion: 2,
+    defaultMode:
+      raw.defaultMode === "thematic_goal" ||
+      raw.defaultMode === "doc_deep_dive" ||
+      raw.defaultMode === "curiosity_qa"
+        ? raw.defaultMode
+        : def.defaultMode,
+    pedagogyPreferences:
+      typeof raw.pedagogyPreferences === "string" && raw.pedagogyPreferences.trim()
+        ? raw.pedagogyPreferences.trim()
+        : def.pedagogyPreferences,
+    visualPreference:
+      raw.visualPreference === "auto" ||
+      raw.visualPreference === "svg_first" ||
+      raw.visualPreference === "structured_safe"
+        ? raw.visualPreference
+        : "auto",
+    wantToLearn: Array.isArray(raw.wantToLearn)
+      ? raw.wantToLearn.map(String).filter(Boolean)
+      : splitBoundaryText(fallbackProfile.goalText),
+    dontWantToLearn: Array.isArray(raw.dontWantToLearn)
+      ? raw.dontWantToLearn.map(String).filter(Boolean)
+      : splitBoundaryText(fallbackProfile.lowPriorityText),
+    domains,
+    mirrorDocId: typeof raw.mirrorDocId === "string" && raw.mirrorDocId.trim() ? raw.mirrorDocId.trim() : undefined,
+    updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : fallbackProfile.updatedAt || "",
+  }
+}
 
 export class ReadingProfileService {
   private storage?: PluginStorageLike
@@ -41,20 +126,24 @@ export class ReadingProfileService {
           excludedNotebookIds: [...this.cached.privacy.excludedNotebookIds],
           excludedTags: [...this.cached.privacy.excludedTags],
         },
+        skill: cloneSkill(this.cached.skill),
       }
     }
 
+    const defaultSkill = createDefaultLearnerSkill()
     let bundle: StoredProfileBundle = {
-      profile: createDefaultProfile(),
+      profile: syncSkillToReadingProfile(defaultSkill),
       privacy: getDefaultPrivacyConfig(),
+      skill: defaultSkill,
     }
 
     if (this.storage) {
       try {
         const raw = await this.storage.loadData(READING_PROFILE_STORAGE_KEY)
         if (raw && typeof raw === "object") {
-          const p = (raw as any).profile
-          const pr = (raw as any).privacy
+          const r = raw as any
+          const p = r.profile
+          const pr = r.privacy
           if (p && typeof p === "object") {
             bundle.profile = {
               goalText: typeof p.goalText === "string" ? p.goalText : "",
@@ -73,6 +162,7 @@ export class ReadingProfileService {
                 : getDefaultPrivacyConfig().excludedTags,
             }
           }
+          bundle.skill = normalizeSkill(r.skill, bundle.profile)
         }
       } catch {
         // Use defaults
@@ -83,17 +173,57 @@ export class ReadingProfileService {
     return await this.loadBundle()
   }
 
-  public async saveProfile(profile: Pick<ReadingProfile, "goalText" | "lowPriorityText" | "autoDrafted">): Promise<ReadingProfile> {
+  public async loadLearnerSkill(): Promise<LearnerSkillProfile> {
     const bundle = await this.loadBundle()
-    const next: ReadingProfile = {
+    return bundle.skill
+  }
+
+  public async saveLearnerSkill(nextSkill: LearnerSkillProfile): Promise<LearnerSkillProfile> {
+    const bundle = await this.loadBundle()
+    const stamped: LearnerSkillProfile = {
+      ...cloneSkill(nextSkill),
+      schemaVersion: 2,
+      updatedAt: new Date().toISOString(),
+    }
+    const syncedProfile = syncSkillToReadingProfile(stamped, bundle.profile.autoDrafted)
+    this.cached = {
+      ...bundle,
+      skill: stamped,
+      profile: syncedProfile,
+    }
+    await this.persist()
+    return cloneSkill(stamped)
+  }
+
+  public async applyEvolutionProposal(proposal: SkillEvolutionProposal): Promise<LearnerSkillProfile> {
+    const current = await this.loadLearnerSkill()
+    const evolved = applySkillEvolutionDiff(current, proposal)
+    return await this.saveLearnerSkill(evolved)
+  }
+
+  /**
+   * Backward-compatible save for Phase 3 ReadingProfile UI (keeps LearnerSkillProfile in sync).
+   */
+  public async saveProfile(
+    profile: Pick<ReadingProfile, "goalText" | "lowPriorityText" | "autoDrafted">
+  ): Promise<ReadingProfile> {
+    const bundle = await this.loadBundle()
+    const now = new Date().toISOString()
+    const nextProfile: ReadingProfile = {
       goalText: (profile.goalText || "").trim(),
       lowPriorityText: (profile.lowPriorityText || "").trim(),
-      updatedAt: new Date().toISOString(),
+      updatedAt: now,
       autoDrafted: profile.autoDrafted === true,
     }
-    this.cached = { ...bundle, profile: next }
+    const nextSkill: LearnerSkillProfile = {
+      ...bundle.skill,
+      wantToLearn: splitBoundaryText(nextProfile.goalText),
+      dontWantToLearn: splitBoundaryText(nextProfile.lowPriorityText),
+      updatedAt: now,
+    }
+    this.cached = { ...bundle, profile: nextProfile, skill: nextSkill }
     await this.persist()
-    return next
+    return nextProfile
   }
 
   public async savePrivacy(privacy: AIPrivacyConfig): Promise<AIPrivacyConfig> {
@@ -111,6 +241,47 @@ export class ReadingProfileService {
     this.cached = { ...bundle, privacy: next }
     await this.persist()
     return next
+  }
+
+  /**
+   * Sync the structured LearnerSkillProfile to a human-readable SiYuan mirror document.
+   * Creates the mirror doc if it doesn't exist yet, or appends an updated snapshot section.
+   */
+  public async syncSkillToSiyuanDoc(params: {
+    kernelApi: KernelApiLike
+    notebookId: string
+    targetPath?: string
+  }): Promise<{ docId: string; created: boolean }> {
+    const skill = await this.loadLearnerSkill()
+    const md = renderSkillProfileAsMarkdown(skill)
+
+    if (skill.mirrorDocId && typeof params.kernelApi.getChildBlocks === "function" && typeof params.kernelApi.appendBlock === "function") {
+      try {
+        const existsRes = await params.kernelApi.sql(
+          `SELECT id FROM blocks WHERE id = '${skill.mirrorDocId.replace(/'/g, "''")}' AND type = 'd' LIMIT 1`
+        )
+        const rows = Array.isArray(existsRes?.data) ? (existsRes.data as any[]) : []
+        if (rows.length > 0) {
+          await params.kernelApi.appendBlock(skill.mirrorDocId, `\n---\n\n${md}`, "markdown")
+          return { docId: skill.mirrorDocId, created: false }
+        }
+      } catch {
+        // Mirror doc deleted or inaccessible; recreate below
+      }
+    }
+
+    if (typeof params.kernelApi.createDocWithMd !== "function") {
+      throw new Error("当前内核 API 不支持 createDocWithMd")
+    }
+
+    const docPath = params.targetPath?.trim() || "/_个人学习Skill档案"
+    const res = await params.kernelApi.createDocWithMd(params.notebookId, docPath, md)
+    if (!res || res.code !== 0 || typeof res.data !== "string" || !res.data) {
+      throw new Error(`创建学习 Skill 镜像文档失败: ${res?.msg || "未知错误"}`)
+    }
+    const newDocId = res.data
+    await this.saveLearnerSkill({ ...skill, mirrorDocId: newDocId })
+    return { docId: newDocId, created: true }
   }
 
   /**

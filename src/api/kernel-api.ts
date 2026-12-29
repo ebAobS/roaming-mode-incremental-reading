@@ -25,6 +25,7 @@
 
 import { BaseApi, SiyuanData } from "./base-api"
 import { StrUtil } from "zhi-common"
+import { siyuanApiToken, siyuanApiUrl } from "../Constants"
 
 /**
  * 思源笔记服务端API v2.8.9
@@ -525,6 +526,105 @@ class KernelApi extends BaseApi {
       id,
       previousID,
       parentID,
+    })
+  }
+
+  /**
+   * 在指定块之后（或之前）插入新块
+   */
+  public async insertBlock(params: {
+    data: string
+    dataType?: "markdown" | "dom"
+    previousID?: string
+    nextID?: string
+    parentID?: string
+  }): Promise<SiyuanData> {
+    const payload: Record<string, any> = {
+      dataType: params.dataType ?? "markdown",
+      data: params.data,
+    }
+    if (params.previousID) payload.previousID = params.previousID
+    if (params.nextID) payload.nextID = params.nextID
+    if (params.parentID) payload.parentID = params.parentID
+    return await this.siyuanRequest("/api/block/insertBlock", payload)
+  }
+
+  /**
+   * 向指定父文档/块开头插入新块
+   */
+  public async prependBlock(
+    parentID: string,
+    data: string,
+    dataType: "markdown" | "dom" = "markdown"
+  ): Promise<SiyuanData> {
+    return await this.siyuanRequest("/api/block/prependBlock", {
+      parentID,
+      dataType,
+      data,
+    })
+  }
+
+  /**
+   * 上传二进制/文本资产文件（如 SVG 思维模型图）到思源 assets 目录
+   */
+  public async uploadAsset(params: {
+    fileName: string
+    content: string | Blob
+    mimeType?: string
+    assetsDirPath?: string
+  }): Promise<SiyuanData> {
+    const form = new FormData()
+    form.append("assetsDirPath", params.assetsDirPath || "/assets/vibe-learning/")
+    const blob =
+      params.content instanceof Blob
+        ? params.content
+        : new Blob([params.content], { type: params.mimeType || "image/svg+xml;charset=utf-8" })
+    form.append("file[]", blob, params.fileName)
+
+    const reqUrl = `${siyuanApiUrl}/api/asset/upload`
+    const headers: Record<string, string> = {}
+    if (siyuanApiToken) {
+      headers["Authorization"] = `Token ${siyuanApiToken}`
+    }
+    const response = await fetch(reqUrl, {
+      method: "POST",
+      headers,
+      body: form,
+    })
+    return (await response.json()) as SiyuanData
+  }
+
+  /**
+   * 获取思源原生 Riff 闪卡卡包列表
+   */
+  public async getRiffDecks(): Promise<SiyuanData> {
+    return await this.siyuanRequest("/api/riff/getRiffDecks", {})
+  }
+
+  /**
+   * 创建新的思源原生 Riff 闪卡卡包
+   */
+  public async createRiffDeck(name: string): Promise<SiyuanData> {
+    return await this.siyuanRequest("/api/riff/createRiffDeck", { name })
+  }
+
+  /**
+   * 将指定块注册为思源原生 Riff 闪卡
+   */
+  public async addRiffCards(deckID: string, blockIDs: string[]): Promise<SiyuanData> {
+    return await this.siyuanRequest("/api/riff/addRiffCards", {
+      deckID,
+      blockIDs,
+    })
+  }
+
+  /**
+   * 从思源 Riff 卡包移除闪卡
+   */
+  public async removeRiffCards(deckID: string, blockIDs: string[]): Promise<SiyuanData> {
+    return await this.siyuanRequest("/api/riff/removeRiffCards", {
+      deckID,
+      blockIDs,
     })
   }
 }

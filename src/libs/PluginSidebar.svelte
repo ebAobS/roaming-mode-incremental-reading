@@ -2055,6 +2055,77 @@ const sortHistory = (items: FilterHistoryItem[]) =>
           <button class="tool-chip-btn" on:click={openTaxonomyFilingModal} title="迭代式人机协同目录树归类：AI试分 -> 三态审核 -> 自动学习规则 -> 逐轮越分越准">📂 目录树归类</button>
           <button class="tool-chip-btn" on:click={openDocMergeModal} title="发现相似文档与碎片小文档：用户审定先后与标题，原生块移动零断链合并">🧩 相似/小文档合并</button>
         </div>
+        <div class="governance-tools-row">
+          <button
+            class="tool-chip-btn"
+            on:click={() => pluginInstance.openVibeLearningTab()}
+            title="打开全尺寸 Vibe Learning 工作台：主题推荐、块级溯源边讲边画、闭卷复述与思维模型"
+          >
+            🧠 Vibe 学习
+          </button>
+          <button
+            class="tool-chip-btn"
+            on:click={() => pluginInstance.openLearnerSkillModal()}
+            title="维护进化型个人学习 Skill：知/未知边界、想学/不想学、掌握深度契约（L1-L4）"
+          >
+            🧬 学习 Skill
+          </button>
+          <button
+            class="tool-chip-btn"
+            on:click={async () => {
+              if (!currentRndId) {
+                showMessage("请先漫游或打开一篇文档", 2500, "info")
+                return
+              }
+              try {
+                const md = await pluginInstance.kernelApi.getDocMarkdown(currentRndId)
+                pluginInstance.openSummarizePopover({
+                  sourceText: md,
+                  title: currentRoamingDocTitle,
+                  docId: currentRndId,
+                  isFullDoc: true,
+                })
+              } catch (err) {
+                showMessage("读取文档内容失败", 3000, "error")
+              }
+            }}
+            title="极速流式总结当前文档，并自动回填语义摘要缓存"
+          >
+            ✨ 总结本文
+          </button>
+          <button
+            class="tool-chip-btn"
+            on:click={async () => {
+              let docIds = currentRndId ? [currentRndId] : []
+              let label = currentRndId ? `当前文档：《${currentRoamingDocTitle}》` : "当前筛选范围"
+              if (docIds.length === 0) {
+                try {
+                  const reviewer = await ensureReviewer()
+                  const cond = reviewer.buildFilterCondition(storeConfig)
+                  const scopeDocs = await pluginInstance.docRepository.listDocsExtended({
+                    filterCondition: cond,
+                    excludeDone: true,
+                  })
+                  docIds = scopeDocs
+                    .sort((a, b) => b.priority - a.priority)
+                    .slice(0, 8)
+                    .map((d) => d.id)
+                  label = `当前筛选域高优前 ${docIds.length} 篇文档`
+                } catch {
+                  // Fallback
+                }
+              }
+              pluginInstance.openFlashcardStudio({
+                scopeLabel: label,
+                sourceDocIds: docIds,
+                topicTitle: currentRoamingDocTitle !== "-" ? currentRoamingDocTitle : "知识库精选",
+              })
+            }}
+            title="AI 抽提原子闪卡 -> 人工审核编辑 -> 写入思源原生 Riff 卡包（支持当前文档或筛选域）"
+          >
+            🃏 制作闪卡
+          </button>
+        </div>
         <div class="preset-bar" title="切换当前漫游与推荐心态">
           {#each ROAM_PRESET_LIST as preset}
             <button

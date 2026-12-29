@@ -36,7 +36,7 @@
  * 3. 工具方法 - 包括配置加载等辅助功能
  */
 
-import { App, getFrontend, IModel, IObject, Plugin } from "siyuan"
+import { App, Dialog, getFrontend, IModel, IObject, openTab, Plugin, showMessage } from "siyuan"
 import { simpleLogger } from "zhi-lib-base"
 
 import "../index.styl"
@@ -51,19 +51,29 @@ import { EmbeddingClusterService } from "./ai/EmbeddingClusterService"
 import { LlmPriorityService } from "./ai/LlmPriorityService"
 import { LlmFilingService } from "./ai/LlmFilingService"
 import { LlmMergeService } from "./ai/LlmMergeService"
+import { GroundedBlockRetriever } from "./ai/GroundedBlockRetriever"
+import { LlmFlashcardService } from "./ai/LlmFlashcardService"
 import { DocVectorStore } from "./storage/DocVectorStore"
 import { SiyuanDocRepository } from "./storage/SiyuanDocRepository"
 import { BanditStore } from "./storage/BanditStore"
 import { UndoSnapshotStore } from "./storage/UndoSnapshotStore"
 import { GovernanceStore } from "./storage/GovernanceStore"
+import { VibeStore } from "./storage/VibeStore"
 import { RoamingEngine } from "./service/RoamingEngine"
 import { PriorityEvolutionService } from "./service/PriorityEvolutionService"
 import { TaxonomyFilingService } from "./service/TaxonomyFilingService"
 import { DocumentMergeService } from "./service/DocumentMergeService"
+import { QuickSummarizeService } from "./service/QuickSummarizeService"
+import { VibeLearningService } from "./service/VibeLearningService"
+import { FlashcardStudioService } from "./service/FlashcardStudioService"
 import { ROAM_PRESETS } from "./domain/reranker"
-import type { RoamPresetId } from "./domain/types"
+import type { LearningModeId, RoamPresetId } from "./domain/types"
 import { initFloatingButton } from "./floatingButton"
 import PluginSidebar from "./libs/PluginSidebar.svelte"
+import VibeWorkspaceTab from "./libs/vibe/VibeWorkspaceTab.svelte"
+import LearnerSkillModal from "./libs/dialogs/LearnerSkillModal.svelte"
+import SummarizePopover from "./libs/dialogs/SummarizePopover.svelte"
+import FlashcardStudioModal from "./libs/dialogs/FlashcardStudioModal.svelte"
 import RandomDocConfig, { FilterMode, ReviewMode } from "./models/RandomDocConfig"
 import { icons } from "./utils/svg"
 
@@ -110,6 +120,18 @@ export default class RandomDocPlugin extends Plugin {
   public taxonomyFilingService: TaxonomyFilingService
   /** 1.3.14 Phase 4B 小文档与相似文档安全无损合并服务 */
   public documentMergeService: DocumentMergeService
+  /** 1.3.15 Phase 5-8 Vibe Learning 持久化存储 */
+  public vibeStore: VibeStore
+  /** 1.3.16 Phase 6 思源块级 Embedding 溯源检索器 */
+  public groundedBlockRetriever: GroundedBlockRetriever
+  /** 1.3.17 Phase 5 极速流式总结服务 */
+  public quickSummarizeService: QuickSummarizeService
+  /** 1.3.18 Phase 6-7 Vibe Learning 深度建构学习服务 */
+  public vibeLearningService: VibeLearningService
+  /** 1.3.19 Phase 8 审核编辑式思源原生闪卡工作台服务 */
+  public flashcardStudioService: FlashcardStudioService
+  private boundContentMenuHandler?: (event: any) => void
+  private boundBlockMenuHandler?: (event: any) => void
 
   /** 1.4 自定义标签页对象 */
   public customTabObject: () => IModel
@@ -255,6 +277,35 @@ export default class RandomDocPlugin extends Plugin {
       llmMerge: new LlmMergeService(this.aiAdapter),
       governanceStore: this.governanceStore,
     })
+    this.vibeStore = new VibeStore(this)
+    this.groundedBlockRetriever = new GroundedBlockRetriever({
+      kernelApi: this.kernelApi,
+      docRepo: this.docRepository,
+      aiAdapter: this.aiAdapter,
+    })
+    this.quickSummarizeService = new QuickSummarizeService({
+      aiAdapter: this.aiAdapter,
+      profileService: this.readingProfileService,
+      vectorStore: this.docVectorStore,
+      kernelApi: this.kernelApi,
+    })
+    this.vibeLearningService = new VibeLearningService({
+      kernelApi: this.kernelApi,
+      docRepo: this.docRepository,
+      aiAdapter: this.aiAdapter,
+      vectorStore: this.docVectorStore,
+      embeddingSync: this.embeddingSyncService,
+      clusterService: this.embeddingClusterService,
+      profileService: this.readingProfileService,
+      retriever: this.groundedBlockRetriever,
+      vibeStore: this.vibeStore,
+    })
+    this.flashcardStudioService = new FlashcardStudioService({
+      kernelApi: this.kernelApi,
+      docRepo: this.docRepository,
+      profileService: this.readingProfileService,
+      llmFlashcard: new LlmFlashcardService(this.aiAdapter),
+    })
   }
 
   /**
@@ -271,8 +322,257 @@ export default class RandomDocPlugin extends Plugin {
     await registerCommand(this)
     // 2.3 初始化主页面浮动按钮（手机端友好）
     await initFloatingButton(this)
-    // 2.4 初始化侧边栏面板
+    // 2.4 注册 Vibe Learning 全尺寸主标签页与编辑器快捷菜单
+    this.registerVibeLearningTabAndMenus()
+    // 2.5 初始化侧边栏面板
     await this.initSidebar()
+  }
+
+  private registerVibeLearningTabAndMenus() {
+    const self = this
+    this.addTab({
+      type: "vibe-learning",
+      init() {
+        const mountEl = document.createElement("div")
+        mountEl.style.height = "100%"
+        mountEl.style.width = "100%"
+        this.element.innerHTML = ""
+        this.element.appendChild(mountEl)
+        const d = (this.data || {}) as any
+        const comp = new VibeWorkspaceTab({
+          target: mountEl,
+          props: {
+            pluginInstance: self,
+            initialTopicId: d.topicId || "",
+            initialSeedQuestion: d.seedQuestion || "",
+            initialSourceDocIds: Array.isArray(d.sourceDocIds) ? d.sourceDocIds : [],
+            initialMode: d.mode || "thematic_goal",
+          },
+        })
+        ;(this as any).__vibeComp = comp
+      },
+      destroy() {
+        const comp = (this as any).__vibeComp
+        if (comp && typeof comp.$destroy === "function") {
+          comp.$destroy()
+        }
+      },
+    })
+
+    // 编辑器划选文本右键菜单：极速 Summarize / 用 Vibe 讲透 / 制作闪卡
+    this.boundContentMenuHandler = (event: any) => {
+      const detail = event?.detail
+      const menu = detail?.menu
+      const range: Range | undefined = detail?.range
+      const selectedText = range?.toString?.()?.trim() || window.getSelection?.()?.toString?.()?.trim() || ""
+      if (!menu || selectedText.length < 4) return
+
+      const protyle = detail?.protyle
+      const rootDocId = protyle?.block?.rootID || ""
+      const blockEl = (range?.startContainer?.parentElement || range?.startContainer as any)?.closest?.("[data-node-id]")
+      const blockId = blockEl?.getAttribute?.("data-node-id") || ""
+
+      menu.addSeparator()
+      menu.addItem({
+        icon: "iconSparkles",
+        label: "✨ 极速总结 (Summarize)",
+        click: () => {
+          this.openSummarizePopover({
+            sourceText: selectedText,
+            docId: rootDocId,
+            blockId,
+            isFullDoc: false,
+          })
+        },
+      })
+      menu.addItem({
+        icon: "iconLight",
+        label: "🧠 用 Vibe Learning 讲透这段",
+        click: () => {
+          this.openVibeLearningTab({
+            seedQuestion: `请结合我的笔记画图讲透这段内容：${selectedText.slice(0, 180)}`,
+            sourceDocIds: rootDocId ? [rootDocId] : [],
+            mode: "doc_deep_dive",
+          })
+        },
+      })
+      menu.addItem({
+        icon: "iconRiffCard",
+        label: "🃏 从选中内容制作闪卡",
+        click: () => {
+          this.openFlashcardStudio({
+            scopeLabel: "编辑器选中片段",
+            sourceText: selectedText,
+            sourceDocIds: rootDocId ? [rootDocId] : [],
+            sourceBlockId: blockId,
+          })
+        },
+      })
+    }
+
+    // 块图标菜单：支持单块/多块极速 Summarize、Vibe 钻取与制闪卡
+    this.boundBlockMenuHandler = (event: any) => {
+      const detail = event?.detail
+      const menu = detail?.menu
+      const blockElements: HTMLElement[] = Array.isArray(detail?.blockElements) ? detail.blockElements : []
+      if (!menu || blockElements.length === 0) return
+
+      const rootDocId = detail?.protyle?.block?.rootID || ""
+      const firstBlockId = blockElements[0]?.getAttribute?.("data-node-id") || ""
+      const combinedText = blockElements
+        .map((el) => (el.textContent || "").trim())
+        .filter(Boolean)
+        .join("\n\n")
+      if (combinedText.length < 4) return
+
+      menu.addSeparator()
+      menu.addItem({
+        icon: "iconSparkles",
+        label: "✨ 极速总结选中块",
+        click: () => {
+          this.openSummarizePopover({
+            sourceText: combinedText,
+            docId: rootDocId,
+            blockId: firstBlockId,
+            isFullDoc: false,
+          })
+        },
+      })
+      menu.addItem({
+        icon: "iconRiffCard",
+        label: "🃏 从选中块制作闪卡",
+        click: () => {
+          this.openFlashcardStudio({
+            scopeLabel: `选中 ${blockElements.length} 个块`,
+            sourceText: combinedText,
+            sourceDocIds: rootDocId ? [rootDocId] : [],
+            sourceBlockId: firstBlockId,
+          })
+        },
+      })
+    }
+
+    this.eventBus?.on?.("open-menu-content", this.boundContentMenuHandler)
+    this.eventBus?.on?.("click-blockicon", this.boundBlockMenuHandler)
+  }
+
+  public openVibeLearningTab(options: {
+    topicId?: string
+    seedQuestion?: string
+    sourceDocIds?: string[]
+    mode?: LearningModeId
+  } = {}) {
+    openTab({
+      app: this.app,
+      custom: {
+        id: `${this.name}vibe-learning`,
+        icon: "iconLight",
+        title: "Vibe Learning",
+        data: options,
+      },
+    })
+  }
+
+  public openLearnerSkillModal() {
+    const dialog = new Dialog({
+      title: "🧬 进化型个人学习 Skill",
+      content: `<div id="rm-learner-skill-host"></div>`,
+      width: "820px",
+    })
+    const host = dialog.element.querySelector("#rm-learner-skill-host") as HTMLElement
+    const comp = new LearnerSkillModal({
+      target: host,
+      props: { pluginInstance: this, dialog },
+    })
+    const origDestroy = dialog.destroy.bind(dialog)
+    dialog.destroy = (opts?: any) => {
+      comp.$destroy()
+      origDestroy(opts)
+    }
+  }
+
+  public openSummarizePopover(params: {
+    sourceText: string
+    title?: string
+    docId?: string
+    blockId?: string
+    isFullDoc?: boolean
+  }) {
+    if (!params.sourceText || !params.sourceText.trim()) {
+      showMessage("没有可总结的文本内容", 2500, "error")
+      return
+    }
+    const dialog = new Dialog({
+      title: "✨ 极速 Summarize",
+      content: `<div id="rm-summarize-host"></div>`,
+      width: "640px",
+    })
+    const host = dialog.element.querySelector("#rm-summarize-host") as HTMLElement
+    const comp = new SummarizePopover({
+      target: host,
+      props: {
+        pluginInstance: this,
+        sourceText: params.sourceText,
+        title: params.title || "",
+        docId: params.docId || "",
+        blockId: params.blockId || "",
+        isFullDoc: params.isFullDoc === true,
+        dialog,
+        onOpenVibe: (seedQuestion) => {
+          this.openVibeLearningTab({
+            seedQuestion,
+            sourceDocIds: params.docId ? [params.docId] : [],
+            mode: "doc_deep_dive",
+          })
+        },
+        onOpenFlashcards: () => {
+          this.openFlashcardStudio({
+            scopeLabel: params.title ? `《${params.title}》` : "选中片段",
+            sourceText: params.sourceText,
+            sourceDocIds: params.docId ? [params.docId] : [],
+            sourceBlockId: params.blockId || "",
+            topicTitle: params.title || "",
+          })
+        },
+      },
+    })
+    const origDestroy = dialog.destroy.bind(dialog)
+    dialog.destroy = (opts?: any) => {
+      comp.$destroy()
+      origDestroy(opts)
+    }
+  }
+
+  public openFlashcardStudio(params: {
+    scopeLabel: string
+    sourceText?: string
+    sourceDocIds?: string[]
+    sourceBlockId?: string
+    topicTitle?: string
+  }) {
+    const dialog = new Dialog({
+      title: "🃏 审核编辑式 AI 闪卡工作台",
+      content: `<div id="rm-flashcard-host"></div>`,
+      width: "820px",
+    })
+    const host = dialog.element.querySelector("#rm-flashcard-host") as HTMLElement
+    const comp = new FlashcardStudioModal({
+      target: host,
+      props: {
+        pluginInstance: this,
+        scopeLabel: params.scopeLabel,
+        sourceText: params.sourceText || "",
+        sourceDocIds: params.sourceDocIds || [],
+        sourceBlockId: params.sourceBlockId || "",
+        topicTitle: params.topicTitle || "",
+        dialog,
+      },
+    })
+    const origDestroy = dialog.destroy.bind(dialog)
+    dialog.destroy = (opts?: any) => {
+      comp.$destroy()
+      origDestroy(opts)
+    }
   }
 
   /**
@@ -280,6 +580,12 @@ export default class RandomDocPlugin extends Plugin {
    * 当插件被关闭或应用退出时调用，用于清理资源
    */
   onunload() {
+    if (this.boundContentMenuHandler) {
+      this.eventBus?.off?.("open-menu-content", this.boundContentMenuHandler)
+    }
+    if (this.boundBlockMenuHandler) {
+      this.eventBus?.off?.("click-blockicon", this.boundBlockMenuHandler)
+    }
     // 2.1.1 清理文档总数缓存
     // IncrementalReviewer.clearAllCache() // 方法不存在，暂时注释
     
